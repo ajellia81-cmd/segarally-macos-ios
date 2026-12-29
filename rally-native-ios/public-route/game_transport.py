@@ -11,6 +11,8 @@ from probe_private_release import BASE, REPO, request
 
 INPUT_NAME = "srallycb-build.zip"
 INPUT_SIZE = 17066526
+INPUT_DRAFT_ID = "503185276"
+INPUT_CANONICAL_TAG = "untagged-e04af8761a8f3321a419"
 INPUT_SHA = "9e51918d6edf053b517e07e37cb88e2cfe589c32a826f56eb9ebb0a5e25d7ec0"
 IPA_NAME = "SegaRallyNative-unsigned.ipa"
 MAX_IPA = 128 * 1024**2
@@ -73,21 +75,43 @@ def asset_url(asset):
     return f"{BASE}/releases/assets/{aid}"
 
 
+def check_draft(metadata, release_id, tag, canonical=None):
+    prefix = f"https://github.com/{REPO}/releases/tag/"
+    html = metadata.get("html_url", "")
+    if (metadata.get("id") != int(release_id) or metadata.get("draft") is not True
+            or metadata.get("tag_name") != tag or not isinstance(html, str)
+            or metadata.get("author", {}).get("login") != "ajellia81-cmd"
+            or not html.startswith(prefix)):
+        raise RuntimeError("Unexpected draft identity")
+    slug = html[len(prefix):]
+    if not re.fullmatch(r"untagged-[0-9a-f]{20}", slug) or (canonical is not None and slug != canonical):
+        raise RuntimeError("Unexpected canonical draft path")
+    strict_denial(request(html))
+    return slug
+
+
+def browser_asset(asset, slug, name):
+    expected = f"https://github.com/{REPO}/releases/download/{slug}/{name}"
+    if asset.get("browser_download_url") != expected:
+        raise RuntimeError("Unexpected canonical asset path")
+    strict_denial(request(expected))
+
+
 def input_draft(token, release_id):
-    if not re.fullmatch(r"[1-9][0-9]{0,19}", release_id):
-        raise RuntimeError("Invalid input draft ID")
+    if release_id != INPUT_DRAFT_ID:
+        raise RuntimeError("Input ID differs from the authorized draft")
     url = f"{BASE}/releases/{release_id}"
     metadata = json_call(url, token)
     strict_denial(request(url))
+    slug = check_draft(metadata, release_id, "rally-native-input", INPUT_CANONICAL_TAG)
     assets = metadata.get("assets", [])
-    if (metadata.get("draft") is not True or metadata.get("tag_name") != "rally-native-input"
-            or len(assets) != 1 or assets[0].get("name") != INPUT_NAME
-            or assets[0].get("size") != INPUT_SIZE):
+    if (len(assets) != 1 or assets[0].get("name") != INPUT_NAME
+            or assets[0].get("size") != INPUT_SIZE
+            or assets[0].get("digest") != "sha256:" + INPUT_SHA
+            or assets[0].get("state") != "uploaded"
+            or assets[0].get("uploader", {}).get("login") != "ajellia81-cmd"):
         raise RuntimeError("Expected exactly one approved Revision B input in its draft")
-    expected_download = f"https://github.com/{REPO}/releases/download/rally-native-input/{INPUT_NAME}"
-    if assets[0].get("browser_download_url") != expected_download:
-        raise RuntimeError("Unexpected input browser download route")
-    strict_denial(request(expected_download))
+    browser_asset(assets[0], slug, INPUT_NAME)
     return asset_url(assets[0])
 
 
@@ -128,7 +152,8 @@ def main():
         try:
             strict_denial(request(draft))
             upload = f"https://uploads.github.com/repos/{REPO}/releases/{rid}/assets"
-            if result.get("draft") is not True or result.get("upload_url") != upload + "{?name,label}":
+            slug = check_draft(result, rid, tag)
+            if result.get("upload_url") != upload + "{?name,label}":
                 raise RuntimeError("Invalid result upload route")
             status, returned, _ = request(upload + "?name=" + IPA_NAME, method="POST", token=token,
                                           data=data, mime="application/octet-stream")
@@ -136,13 +161,18 @@ def main():
                 raise RuntimeError(f"Result upload response {status}")
             asset = json.loads(returned)
             output_url = asset_url(asset)
-            expected_download = f"https://github.com/{REPO}/releases/download/{tag}/{IPA_NAME}"
-            if asset.get("browser_download_url") != expected_download:
-                raise RuntimeError("Unexpected result browser download route")
-            strict_denial(request(expected_download))
+            digest = hashlib.sha256(data).hexdigest()
+            if (asset.get("name") != IPA_NAME or asset.get("size") != len(data)
+                    or asset.get("digest") != "sha256:" + digest or asset.get("state") != "uploaded"):
+                raise RuntimeError("Unexpected result asset metadata")
+            browser_asset(asset, slug, IPA_NAME)
             received = read_asset(output_url, token, MAX_IPA)
-            if (len(received) != len(data) or hashlib.sha256(received).digest() != hashlib.sha256(data).digest()
-                    or json_call(draft, token).get("draft") is not True):
+            final = json_call(draft, token)
+            check_draft(final, rid, tag, slug)
+            final_assets = final.get("assets", [])
+            if (len(received) != len(data) or hashlib.sha256(received).hexdigest() != digest
+                    or len(final_assets) != 1 or asset_url(final_assets[0]) != output_url
+                    or final_assets[0].get("digest") != "sha256:" + digest):
                 raise RuntimeError("Private result verification failed")
             delivered = True
             json_call(input_url, token, method="DELETE", expect=204)

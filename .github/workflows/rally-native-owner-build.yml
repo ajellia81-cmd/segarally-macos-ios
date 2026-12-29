@@ -6,6 +6,7 @@ on:
         description: Dedicated private Revision B draft release ID
         required: true
         type: string
+        default: "503185276"
       owner_only_confirmed:
         description: Private destination access remains limited to the owner
         required: true
@@ -23,7 +24,8 @@ jobs:
       ${{ github.repository == 'ajellia81-cmd/segarally-macos-ios' &&
            !github.event.repository.private && github.ref == 'refs/heads/main' &&
            github.actor == 'ajellia81-cmd' && github.triggering_actor == 'ajellia81-cmd' &&
-           github.run_attempt == 1 && inputs.owner_only_confirmed }}
+           github.run_attempt == 1 && inputs.input_draft_id == '503185276' &&
+           inputs.owner_only_confirmed }}
     runs-on: macos-15-intel
     timeout-minutes: 90
     environment: rally-private-transport-probe
