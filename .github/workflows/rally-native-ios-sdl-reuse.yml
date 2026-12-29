@@ -1,0 +1,35 @@
+name: Sega Rally iPhoneOS public SDL reuse
+on:
+  push:
+    branches: [rally-native-sdl-reuse]
+    paths:
+      - '.github/workflows/rally-native-ios-sdl-reuse.yml'
+      - 'rally-native-ios/**'
+permissions:
+  contents: read
+concurrency:
+  group: rally-native-public-sdl-reuse
+  cancel-in-progress: false
+jobs:
+  ios:
+    name: SDL prebuild and iPhoneOS reuse
+    if: ${{ github.repository == 'ajellia81-cmd/segarally-macos-ios' && !github.event.repository.private }}
+    runs-on: macos-15-intel
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and link the public dependency with synthetic tests
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+        run: |
+          mkdir -p "$RUNNER_TEMP/rally-sdl-public"
+          bash rally-native-ios/public-prebuild/validate-reuse.sh "$RUNNER_TEMP/rally-sdl-public"
+      - name: Publish only the verified public SDL package
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdl3-iphoneos-arm64-xcode16.4
+          path: ${{ runner.temp }}/rally-sdl-public/sdl-iphoneos.tar.gz
+          if-no-files-found: error
+          retention-days: 7

@@ -10,7 +10,43 @@
  set(HOST_TARGET segarally_native)
  if(SEGARALLY_FRONTEND_COMPILE_ONLY)
      set(HOST_TARGET segarally_frontend_compile)
-@@ -147,6 +144,10 @@
+@@ -36,6 +33,10 @@
+ get_filename_component(ROOT "${ROOT}" ABSOLUTE)
+ set(SEGARALLY_NATIVE_BUILD "${ROOT}/build/segarally-timed" CACHE PATH "Audited native generation directory")
+ option(SEGARALLY_SOUND "Build optional diagnostic native SCSP sound support" OFF)
++option(SEGARALLY_DRIVE_TRACE "Enable private host-only drive command diagnostics" OFF)
++if(SEGARALLY_DRIVE_TRACE AND CMAKE_SYSTEM_NAME STREQUAL "iOS")
++    message(FATAL_ERROR "Drive trace is intentionally unavailable in iOS app packages")
++endif()
+ option(SEGARALLY_INPUT_RECORDING "Build opt-in Mac input recording and offline same-executable replay" ON)
+ option(SEGARALLY_INSTRUCTION_BOUNDARY_HOOK "Build audited exact per-instruction hook support (runtime opt-in)" OFF)
+ set(SEGARALLY_SOUND_BUILD "${ROOT}/build/validation/segarally-pipeline" CACHE PATH "Audited timed sound generation directory")
+@@ -50,7 +51,23 @@
+ set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+ set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+ set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+-add_subdirectory("${SEGARALLY_SDL_SOURCE}" "${CMAKE_BINARY_DIR}/sdl3" EXCLUDE_FROM_ALL)
++# A public iPhoneOS dependency build can supply this relocatable package.
++# No private input participates in building SDL. Keep the source checkout for
++# the pinned revision check and license staging.
++if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND DEFINED ENV{SEGARALLY_PREBUILT_SDL})
++    set(_rally_sdl_config "$ENV{SEGARALLY_PREBUILT_SDL}")
++    if(NOT IS_ABSOLUTE "${_rally_sdl_config}" OR
++       NOT EXISTS "${_rally_sdl_config}/SDL3Config.cmake")
++        message(FATAL_ERROR "Expected an absolute path to the verified SDL3 package directory")
++    endif()
++    find_package(SDL3 3.4.16 EXACT CONFIG REQUIRED COMPONENTS SDL3-static
++        PATHS "${_rally_sdl_config}" NO_DEFAULT_PATH)
++    if(NOT TARGET SDL3::SDL3-static)
++        message(FATAL_ERROR "Verified SDL package has no static iPhoneOS target")
++    endif()
++else()
++    add_subdirectory("${SEGARALLY_SDL_SOURCE}" "${CMAKE_BINARY_DIR}/sdl3" EXCLUDE_FROM_ALL)
++endif()
+ # Reuse Daytona's pinned, MIT-licensed display interface and GPU backend.
+ set(SEGARALLY_IMGUI_SOURCE "${ROOT}/extern/imgui" CACHE PATH "Pinned Dear ImGui source")
+ execute_process(COMMAND git -C "${SEGARALLY_IMGUI_SOURCE}" rev-parse HEAD
+@@ -147,6 +164,10 @@
      option(SEGARALLY_IOS_SIGNING "Sign the personal iOS app with Xcode" OFF)
      # Actual Xcode resource inputs establish copy/sign dependencies, including
      # incremental builds where imported data changes without a relink.
@@ -21,7 +57,7 @@
      set(ASSET_STAGE "${CMAKE_BINARY_DIR}/assets")
      execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/stage_data.py"
          --native-build "${SEGARALLY_NATIVE_BUILD}" --output "${ASSET_STAGE}" ${STAGE_ARGS}
-@@ -170,6 +171,7 @@
+@@ -170,6 +191,7 @@
              --native-build "${SEGARALLY_NATIVE_BUILD}" --output "${ASSET_STAGE}" ${STAGE_ARGS}
          BYPRODUCTS ${ASSETS} VERBATIM COMMENT "Verify personally imported Sega Rally assets")
      add_dependencies(${HOST_TARGET} segarally_assets)
@@ -29,7 +65,7 @@
      target_compile_definitions(${HOST_TARGET} PRIVATE SEGARALLY_IOS=1)
      # The shared original PNG is the only committed icon. Xcode compiles the
      # derived asset catalog before signing; never inject resources after signing.
-@@ -211,7 +213,7 @@
+@@ -211,12 +233,15 @@
              XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO"
              XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "")
      endif()
@@ -38,7 +74,15 @@
  else()
      add_executable(${HOST_TARGET} ${SOURCES})
      set(ASSET_DEST "$<TARGET_FILE_DIR:${HOST_TARGET}>/assets")
-@@ -389,7 +391,7 @@
+ endif()
+ target_include_directories(${HOST_TARGET} PRIVATE "${ROOT}/src" "${ROOT}/src/app")
++if(SEGARALLY_DRIVE_TRACE)
++    target_compile_definitions(${HOST_TARGET} PRIVATE SEGARALLY_DRIVE_TRACE=1)
++endif()
+ if(SEGARALLY_NATIVE_METAL)
+     target_compile_definitions(${HOST_TARGET} PRIVATE SEGARALLY_NATIVE_METAL=1)
+     target_compile_options(${HOST_TARGET} PRIVATE
+@@ -389,7 +414,7 @@
          VERBATIM COMMENT "Verify and package personally imported Sega Rally assets")
      endif()
  endif()
@@ -136,11 +180,12 @@
  }
 --- a/src/app/native/metal/metal_presenter.h
 +++ b/src/app/native/metal/metal_presenter.h
-@@ -21,6 +21,7 @@
+@@ -21,6 +21,8 @@
      // input and audio. Only SDL_Metal_* connects its view to CAMetalLayer.
      bool init(SDL_Window *);
      void shutdown();
 +    bool supports_high_refresh() const;
++    void set_high_refresh_active(bool active);
      void *metal_device() const; // Borrowed id<MTLDevice>, valid until shutdown.
      const std::string &error() const;
      Stats stats() const;
@@ -196,7 +241,7 @@
      Stats counts;
      std::string error;
  
-@@ -113,9 +142,19 @@
+@@ -113,9 +142,26 @@
  const std::string &MetalPresenter::error() const { return impl_->error; }
  MetalPresenter::Stats MetalPresenter::stats() const { return impl_->counts; }
  void *MetalPresenter::metal_device() const { return (__bridge void *)impl_->device; }
@@ -205,6 +250,13 @@
 +    return impl_->refresh != nil;
 +#else
 +    return false;
++#endif
++}
++void MetalPresenter::set_high_refresh_active(bool active) {
++#if TARGET_OS_IOS
++    impl_->refresh.paused = !active;
++#else
++    (void)active;
 +#endif
 +}
  bool MetalPresenter::wait_idle() { return impl_->retire(true); }
@@ -216,7 +268,7 @@
      s.model2.shutdown(); s.crt.shutdown(); s.plain = nil; s.nearest = s.linear = nil; s.screen = nil;
      s.queue = nil; s.layer = nil; s.device = nil;
      if (s.view) SDL_Metal_DestroyView(s.view);
-@@ -137,14 +176,20 @@
+@@ -137,14 +183,20 @@
  #endif
      s.layer.maximumDrawableCount = 3;
      s.queue = [s.device newCommandQueue];
@@ -242,7 +294,7 @@
      return true;
  }}
  bool MetalPresenter::render(const rt::Video &video, DisplaySettings &settings, bool update_game,
-@@ -173,21 +218,45 @@
+@@ -173,21 +225,45 @@
      auto command = [s.queue commandBuffer];
      if (!command) { s.error = "Metal command buffer unavailable"; return false; }
      command.label = @"Sega Rally player frame";
@@ -294,7 +346,7 @@
                      s.error = s.crt.error(); return false;
                  }
              } else if (!s.present_plain(command,target,viewport,settings.linear_filter)) return false;
-@@ -209,11 +278,13 @@
+@@ -209,11 +285,13 @@
      auto &s = *impl_;
      if (!s.screen_ready || !s.screen) { s.error = "Metal capture has no game frame"; return false; }
      if (!wait_idle()) return false;
@@ -923,7 +975,40 @@
  #include <algorithm>
  #include <array>
  #include <cstdio>
-@@ -422,6 +428,16 @@
+@@ -105,6 +111,9 @@
+     bool touch_visible=false,unthrottled=false,hidden=false,fullscreen=false,sound=false;
+     bool crt_requested=false,original_display=false,accurate_textures=false,show_display_controls=false;
+     bool instruction_boundary_hook=false,audio_diagnostics=false;
++#ifdef SEGARALLY_DRIVE_TRACE
++    bool drive_trace=false;
++#endif
+ #ifdef SEGARALLY_NATIVE_METAL
+     bool native_metal_requested=true;
+ #else
+@@ -155,6 +164,9 @@
+         else if(arg=="--sound") sound=true;
+         else if(arg=="--no-sound") sound_disabled=true;
+         else if(arg=="--audio-diagnostics") audio_diagnostics=true;
++#ifdef SEGARALLY_DRIVE_TRACE
++        else if(arg=="--drive-trace") drive_trace=true;
++#endif
+         else if(arg=="--instruction-boundary-hook") instruction_boundary_hook=true;
+         else if(arg=="--audio-capture") audio_path=value();
+         else if(arg=="--audio-output-capture") audio_output_path=value();
+@@ -281,6 +293,12 @@
+ #endif
+         if(!reference_path.empty()) {Machine::Options ref_options;ref_options.sound=sound;reference=std::make_unique<Machine>(images,ref_options);}
+         machine=std::make_unique<Machine>(std::move(images),options);
++#ifdef SEGARALLY_DRIVE_TRACE
++        if (drive_trace && !machine->set_drive_command_observer([](uint64_t board_time_ns,uint8_t command) {
++            fprintf(stderr,"drive-command board_ns=%llu value=%02x\n",
++                static_cast<unsigned long long>(board_time_ns),static_cast<unsigned>(command));
++        })) throw std::runtime_error("Drive trace needs Model 2A I/O");
++#endif
+ #ifdef M2_INSTRUCTION_BOUNDARY_HOOK
+         fprintf(stderr,"Exact instruction boundary hook=%d (reference comparison uses outer loop)\n",int(instruction_boundary_hook));
+ #endif
+@@ -422,6 +440,16 @@
              // must not be mistaken for a machine, renderer or pacing stall.
              max_diagnostic_log=SDL_GetTicksNS()-now;
          };
@@ -940,7 +1025,7 @@
          while(!quit) {
              const Uint64 input_start=audio_diagnostics?SDL_GetTicksNS():0;
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -437,7 +453,11 @@
+@@ -437,7 +465,11 @@
                  // held pedal or the Settings-opening finger into ImGui's mouse.
                  const bool blocked_pointer=touch.blocked_contacts();
                  if(event.type==SDL_EVENT_FINGER_DOWN) {
@@ -953,7 +1038,7 @@
                          touch.visible=true;
                          touch_consumed=touch.down(event.tfinger.touchID,event.tfinger.fingerID,
                              event.tfinger.x*touch_width,event.tfinger.y*touch_height,
-@@ -471,9 +491,20 @@
+@@ -471,15 +503,49 @@
                  if(event.type==SDL_EVENT_WINDOW_RESIZED || event.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event.type==SDL_EVENT_WINDOW_SAFE_AREA_CHANGED) touch_layout();
              }
              controls.poll();
@@ -964,6 +1049,10 @@
              if(input_transition) {controls.suppress_held();touch.clear();}
              if(controls.take_menu_request() && focused && !background) display.set_open(!display.open());
 -            if(background) {controls.sample({},false);producer_at=0;SDL_Delay(20);continue;}
++#ifdef SEGARALLY_IOS_MOTION
++            if (native_metal)
++                native_metal->set_high_refresh_active(focused && !background && !display.open() && !quit && !stopped);
++#endif
 +            if(background) {
 +#ifdef SEGARALLY_IOS_MOTION
 +                motion.clear();
@@ -975,11 +1064,10 @@
              if(display_paused!=display.open()) {
                  display_paused=display.open();touch.clear();audio.clear();producer_at=0;controls.suppress_held();
                  if(!display_paused) {
-@@ -512,7 +543,39 @@
-             } else {controls.sample(touch_actions,false);touch.clear();}
-             if(audio_diagnostics) max_input=std::max(max_input,SDL_GetTicksNS()-input_start);
-             bool new_frame=false;
--            if(!stopped && !quit && !display_paused) {
+                     start=SDL_GetTicksNS()-machine->stats().board_time_ns;
+                 }
+             }
++            bool new_frame=false;
 +#ifdef SEGARALLY_IOS_MOTION
 +            const bool use_motion = native_metal && motion_geo && !reference && !unthrottled &&
 +                !frame_limit && !instruction_limit && !stopped && !quit && !display_paused &&
@@ -998,6 +1086,27 @@
 +#else
 +            constexpr bool hold_source = false;
 +#endif
+             std::array<bool,app::segarally::action_count> touch_actions{};
+             using Action=app::segarally::Action;
+             for(const auto &[action,button]:std::array<std::pair<Action,rally::Button>,8>{{
+@@ -492,7 +558,7 @@
+             const auto before=machine->stats();
+             // Display navigation cannot advance replay events or change the
+             // remembered shifter while guest execution is paused.
+-            if(!display_paused) {
++            if(!display_paused && !hold_source) {
+             if(replay && replay->apply(before.frames_rendered,in)) {
+                 fprintf(stderr,"Input replay event: frame=%llu instructions=%llu cycles=%llu in0=%02x steer=%02x gas=%02x brake=%02x\n",
+                     static_cast<unsigned long long>(before.frames_rendered),static_cast<unsigned long long>(before.instructions),
+@@ -509,10 +575,23 @@
+                 if(focused && !controls.binding() && touch.steering_active()) in.analog[0]=touch.steering_adc();
+                 if(!stopped && !quit) touch.consume();
+             } else {controls.sample(touch_actions,false);touch.clear();}
+-            } else {controls.sample(touch_actions,false);touch.clear();}
++            } else if(display_paused) {controls.sample(touch_actions,false);touch.clear();}
+             if(audio_diagnostics) max_input=std::max(max_input,SDL_GetTicksNS()-input_start);
+-            bool new_frame=false;
+-            if(!stopped && !quit && !display_paused) {
 +            if(!stopped && !quit && !display_paused && !hold_source) {
 +#ifdef SEGARALLY_IOS_MOTION
 +                if (native_metal && motion_geo && !reference) {
@@ -1016,7 +1125,7 @@
                  const uint64_t completed=machine->stats().instructions;
                  if(instruction_limit && completed>=instruction_limit) {
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -539,7 +602,21 @@
+@@ -539,7 +618,21 @@
                         a.reference_cycles!=b.reference_cycles || a.frames_rendered!=b.frames_rendered)
                          throw std::runtime_error("Native software/GPU machines diverged before presentation");
                  }
@@ -1039,7 +1148,7 @@
                  else if(outcome.reason!=Machine::Reason::Budget) {
                      stopped=true;result=3;audio.clear();
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -571,7 +648,13 @@
+@@ -571,7 +664,13 @@
                          if(producer_at) max_producer_gap=std::max(max_producer_gap,now-producer_at);
                          producer_at=now;
                      }
@@ -1053,7 +1162,7 @@
                      if(audio_diagnostics) max_audio_push=std::max(max_audio_push,SDL_GetTicksNS()-push_start);
                  }
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -596,7 +679,14 @@
+@@ -596,7 +695,14 @@
  #endif
              }
              if(quit && !new_frame) break;
@@ -1069,7 +1178,7 @@
              const Uint64 presentation_start=audio_diagnostics?SDL_GetTicksNS():0;
              if(show_display_controls && new_frame) {display.set_open(true);show_display_controls=false;}
              display.set_touch_interface(touch.visible);
-@@ -606,8 +696,28 @@
+@@ -606,8 +712,28 @@
  #ifdef SEGARALLY_NATIVE_METAL
              if(native_metal) {
                  if(new_frame) ++displayed;
@@ -1100,7 +1209,7 @@
              } else
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
-@@ -683,7 +793,11 @@
+@@ -683,7 +809,11 @@
                  if(!stopped)terminal_kind=(frame_limit&&displayed>=frame_limit)?record::TerminalKind::FrameLimit:record::TerminalKind::InstructionLimit;
  #endif
              }
@@ -1358,9 +1467,39 @@
  Video &Model2AMachine::video() {
  #ifdef M2_SRALLY_VIDEO
      if (impl_->video) return impl_->video->video();
+@@ -426,6 +433,22 @@
+ #endif
+     return {};
+ }
++bool Model2AMachine::set_drive_command_observer(std::function<void(uint64_t, uint8_t)> observer) {
++#ifdef M2_SRALLY_IO
++    if (impl_->io) {
++        if (observer) {
++            impl_->io->on_drive_command = [machine = impl_.get(), callback = std::move(observer)](uint8_t command) {
++                callback(machine->clock.now_ns(), command);
++            };
++        } else {
++            impl_->io->on_drive_command = {};
++        }
++        return true;
++    }
++#endif
++    return false;
++}
++
+ Model2AIO::Inputs &Model2AMachine::inputs() {
+ #ifdef M2_SRALLY_IO
+     if (impl_->io) return impl_->io->inputs;
 --- a/src/runtime/model2a_machine.h
 +++ b/src/runtime/model2a_machine.h
-@@ -9,6 +9,7 @@
+@@ -3,12 +3,14 @@
+ #pragma once
+ #include "runtime/model2a_bus.h"
+ #include "runtime/model2a_io.h"
++#include <functional>
+ #include <memory>
+ #include <string>
+ #include <vector>
  
  namespace rt {
  class Video;
@@ -1368,14 +1507,18 @@
  class Model2AMachine {
  public:
      struct Images {
-@@ -62,6 +63,7 @@
+@@ -62,7 +64,11 @@
      const Cpu &cpu() const;
      const Model2ABus::Diagnostics &diagnostics() const;
      Video &video();
 +    Geo *motion_geo();
      Model2AIO::Inputs &inputs();
++    // Reports every guest write, including the first and repeated values.
++    // This is a raw drive-board transport; command meaning is game-specific.
++    bool set_drive_command_observer(std::function<void(uint64_t, uint8_t)> observer);
      std::vector<uint8_t> save_eeprom() const;
      void load_eeprom(const std::vector<uint8_t> &image);
+     std::vector<uint8_t> save_backup() const;
 --- a/src/runtime/video.cpp
 +++ b/src/runtime/video.cpp
 @@ -580,6 +580,7 @@
