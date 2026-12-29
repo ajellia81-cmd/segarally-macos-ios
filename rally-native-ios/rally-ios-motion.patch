@@ -36,7 +36,7 @@
 +        message(FATAL_ERROR "Expected an absolute path to the verified SDL3 package directory")
 +    endif()
 +    find_package(SDL3 3.4.16 EXACT CONFIG REQUIRED COMPONENTS SDL3-static
-+        PATHS "${_rally_sdl_config}" NO_DEFAULT_PATH)
++        PATHS "${_rally_sdl_config}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 +    if(NOT TARGET SDL3::SDL3-static)
 +        message(FATAL_ERROR "Verified SDL package has no static iPhoneOS target")
 +    endif()
