@@ -1,0 +1,23 @@
+name: Sega Rally Native iPhoneOS source check
+on:
+  push:
+    branches: [rally-native-ios-source]
+    paths:
+      - '.github/workflows/rally-native-ios-source.yml'
+      - 'rally-native-ios/**'
+permissions:
+  contents: read
+concurrency:
+  group: rally-native-ios-source
+  cancel-in-progress: false
+jobs:
+  ios:
+    name: iPhoneOS ROM-free compile
+    runs-on: macos-15-intel
+    timeout-minutes: 27
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch pinned source and build dependencies
+        run: bash rally-native-ios/source-check.sh

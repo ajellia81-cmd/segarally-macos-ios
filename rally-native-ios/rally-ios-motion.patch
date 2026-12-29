@@ -1,0 +1,1155 @@
+--- a/platform/segarally/CMakeLists.txt
++++ b/platform/segarally/CMakeLists.txt
+@@ -5,9 +5,6 @@
+     enable_language(OBJCXX)
+ endif()
+ option(SEGARALLY_FRONTEND_COMPILE_ONLY "ROM-free real-host compile/link fixture; NEVER a playable build" OFF)
+-if(SEGARALLY_FRONTEND_COMPILE_ONLY AND CMAKE_SYSTEM_NAME STREQUAL "iOS")
+-    message(FATAL_ERROR "The ROM-free frontend compile fixture is desktop-only")
+-endif()
+ set(HOST_TARGET segarally_native)
+ if(SEGARALLY_FRONTEND_COMPILE_ONLY)
+     set(HOST_TARGET segarally_frontend_compile)
+@@ -147,6 +144,10 @@
+     option(SEGARALLY_IOS_SIGNING "Sign the personal iOS app with Xcode" OFF)
+     # Actual Xcode resource inputs establish copy/sign dependencies, including
+     # incremental builds where imported data changes without a relink.
++    if(SEGARALLY_FRONTEND_COMPILE_ONLY)
++        list(APPEND SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/ios/bootstrap.mm")
++        add_executable(${HOST_TARGET} MACOSX_BUNDLE ${SOURCES})
++    else()
+     set(ASSET_STAGE "${CMAKE_BINARY_DIR}/assets")
+     execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/stage_data.py"
+         --native-build "${SEGARALLY_NATIVE_BUILD}" --output "${ASSET_STAGE}" ${STAGE_ARGS}
+@@ -170,6 +171,7 @@
+             --native-build "${SEGARALLY_NATIVE_BUILD}" --output "${ASSET_STAGE}" ${STAGE_ARGS}
+         BYPRODUCTS ${ASSETS} VERBATIM COMMENT "Verify personally imported Sega Rally assets")
+     add_dependencies(${HOST_TARGET} segarally_assets)
++    endif()
+     target_compile_definitions(${HOST_TARGET} PRIVATE SEGARALLY_IOS=1)
+     # The shared original PNG is the only committed icon. Xcode compiles the
+     # derived asset catalog before signing; never inject resources after signing.
+@@ -389,7 +391,7 @@
+         VERBATIM COMMENT "Verify and package personally imported Sega Rally assets")
+     endif()
+ endif()
+-if(SEGARALLY_FRONTEND_COMPILE_ONLY)
++if(SEGARALLY_FRONTEND_COMPILE_ONLY AND NOT CMAKE_CROSSCOMPILING)
+     add_test(NAME segarally_frontend_fixture_refuses_game
+         COMMAND "${Python3_EXECUTABLE}" "${ROOT}/tests/test_segarally_frontend_fixture.py" "$<TARGET_FILE:${HOST_TARGET}>")
+ endif()
+--- a/platform/segarally/ios/Info.plist.in
++++ b/platform/segarally/ios/Info.plist.in
+@@ -16,6 +16,7 @@
+         <key>CFBundleIconName</key><string>AppIcon</string>
+     </dict></dict>
+     <key>LSRequiresIPhoneOS</key><true/>
++    <key>CADisableMinimumFrameDurationOnPhone</key><true/>
+     <key>UISupportedInterfaceOrientations</key><array>
+         <string>UIInterfaceOrientationLandscapeLeft</string>
+         <string>UIInterfaceOrientationLandscapeRight</string>
+--- a/platform/segarally/ios/bootstrap.mm
++++ b/platform/segarally/ios/bootstrap.mm
+@@ -27,6 +27,10 @@
+             return 1;
+         }
+         [work setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
++        NSURL *downloads = [[files URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject
++                            URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
++        if (downloads && [files createDirectoryAtURL:downloads withIntermediateDirectories:YES attributes:nil error:nil])
++            setenv("SEGARALLY_DOWNLOADS_DIR", downloads.path.fileSystemRepresentation, 1);
+         NSString *assets = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"assets"];
+         setenv("SEGARALLY_DATA_DIR", assets.fileSystemRepresentation, 1);
+         setenv("SEGARALLY_SAVE_DIR", work.path.fileSystemRepresentation, 1);
+@@ -57,19 +61,12 @@
+ 
+ int main(int argc, char **argv)
+ {
++#ifdef SEGARALLY_FRONTEND_COMPILE_ONLY
++    (void)argc;
++    (void)argv;
++    return 2; // No guest code or assets in the iPhoneOS compile fixture.
++#endif
+     @autoreleasepool {
+-        NSString *documents = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+-        [NSFileManager.defaultManager createDirectoryAtPath:documents withIntermediateDirectories:YES
+-                                                attributes:nil error:nil];
+-        NSString *log = [documents stringByAppendingPathComponent:@"segarally-native.log"];
+-        if (freopen(log.fileSystemRepresentation, "w", stdout)) {
+-            dup2(fileno(stdout), STDERR_FILENO);
+-            setvbuf(stdout, nullptr, _IOLBF, 0);
+-            setvbuf(stderr, nullptr, _IONBF, 0);
+-        }
+-        fprintf(stderr, "Sega Rally native entry, SDL3 3.4.16, argc=%d\n", argc);
+-        const int result = SDL_RunApp(argc, argv, app_main, nullptr);
+-        fprintf(stderr, "SDL_RunApp returned %d\n", result);
+-        return result;
++        return SDL_RunApp(argc, argv, app_main, nullptr);
+     }
+ }
+--- a/src/app/native/metal/metal_presenter.h
++++ b/src/app/native/metal/metal_presenter.h
+@@ -21,6 +21,7 @@
+     // input and audio. Only SDL_Metal_* connects its view to CAMetalLayer.
+     bool init(SDL_Window *);
+     void shutdown();
++    bool supports_high_refresh() const;
+     void *metal_device() const; // Borrowed id<MTLDevice>, valid until shutdown.
+     const std::string &error() const;
+     Stats stats() const;
+--- a/src/app/native/metal/metal_presenter.mm
++++ b/src/app/native/metal/metal_presenter.mm
+@@ -15,6 +15,17 @@
+ #include <fstream>
+ #include <vector>
+ 
++#if TARGET_OS_IOS
++#import <UIKit/UIKit.h>
++#import <QuartzCore/CADisplayLink.h>
++@interface RallyRefreshTarget : NSObject
++- (void)tick:(CADisplayLink *)link;
++@end
++@implementation RallyRefreshTarget
++- (void)tick:(CADisplayLink *)link { (void)link; }
++@end
++#endif
++
+ namespace app::native {
+ namespace {
+ constexpr int width = 496, height = 384;
+@@ -26,6 +37,9 @@
+     SDL_Window *window = nullptr;
+     SDL_MetalView view = nullptr;
+     CAMetalLayer *layer = nil;
++#if TARGET_OS_IOS
++    CADisplayLink *refresh = nil;
++#endif
+     id<MTLDevice> device = nil;
+     id<MTLCommandQueue> queue = nil;
+     id<MTLTexture> screen = nil;
+@@ -35,6 +49,20 @@
+     MetalModel2 model2;
+     MetalCrt crt;
+     bool screen_ready = false, accurate_textures = false;
++    int render_scale = 1;
++
++    bool allocate_screen(int scale) {
++        auto *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++            width:width * scale height:height * scale mipmapped:NO];
++        desc.storageMode = MTLStorageModeShared;
++        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++        auto texture = [device newTextureWithDescriptor:desc];
++        if (!texture) { error = "Metal game texture creation failed"; return false; }
++        screen = texture;
++        render_scale = scale;
++        screen_ready = false;
++        return true;
++    }
+     Stats counts;
+     std::string error;
+ 
+@@ -113,9 +141,19 @@
+ const std::string &MetalPresenter::error() const { return impl_->error; }
+ MetalPresenter::Stats MetalPresenter::stats() const { return impl_->counts; }
+ void *MetalPresenter::metal_device() const { return (__bridge void *)impl_->device; }
++bool MetalPresenter::supports_high_refresh() const {
++#if TARGET_OS_IOS
++    return impl_->refresh != nil;
++#else
++    return false;
++#endif
++}
+ bool MetalPresenter::wait_idle() { return impl_->retire(true); }
+ void MetalPresenter::shutdown() {
+     auto &s = *impl_; s.retire(true);
++#if TARGET_OS_IOS
++    [s.refresh invalidate]; s.refresh = nil;
++#endif
+     s.model2.shutdown(); s.crt.shutdown(); s.plain = nil; s.nearest = s.linear = nil; s.screen = nil;
+     s.queue = nil; s.layer = nil; s.device = nil;
+     if (s.view) SDL_Metal_DestroyView(s.view);
+@@ -137,14 +175,20 @@
+ #endif
+     s.layer.maximumDrawableCount = 3;
+     s.queue = [s.device newCommandQueue];
+-    auto *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+-        width:width height:height mipmapped:NO];
+-    desc.storageMode = MTLStorageModeShared; desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+-    s.screen = [s.device newTextureWithDescriptor:desc];
+-    if (!s.queue || !s.screen) { s.error = "Metal queue or game texture creation failed"; shutdown(); return false; }
++    if (!s.queue) { s.error = "Metal queue creation failed"; shutdown(); return false; }
++    if (!s.allocate_screen(1)) { shutdown(); return false; }
+     if (!s.model2.init(s.device,MTLPixelFormatBGRA8Unorm)) { s.error = s.model2.error(); shutdown(); return false; }
+     if (!s.crt.init(s.device,MTLPixelFormatBGRA8Unorm)) { s.error = s.crt.error(); shutdown(); return false; }
+     if (!s.make_plain()) { shutdown(); return false; }
++#if TARGET_OS_IOS
++    const auto properties = SDL_GetWindowProperties(window);
++    auto *window_ui = (__bridge UIWindow *)SDL_GetPointerProperty(properties,SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER,nullptr);
++    if (window_ui.screen.maximumFramesPerSecond >= 120) {
++        s.refresh = [window_ui.screen displayLinkWithTarget:[RallyRefreshTarget new] selector:@selector(tick:)];
++        s.refresh.preferredFrameRateRange = CAFrameRateRangeMake(120,120,120);
++        [s.refresh addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
++    }
++#endif
+     return true;
+ }}
+ bool MetalPresenter::render(const rt::Video &video, DisplaySettings &settings, bool update_game,
+@@ -173,9 +217,17 @@
+     auto command = [s.queue commandBuffer];
+     if (!command) { s.error = "Metal command buffer unavailable"; return false; }
+     command.label = @"Sega Rally player frame";
+-    if (update_game || (has_game && s.screen_ready && settings.accurate_textures != s.accurate_textures)) {
++    bool scale_changed = false;
++#ifdef SEGARALLY_IOS
++    const int scale = settings.render_scale ? settings.render_scale :
++        (drawable ? std::clamp(std::min(pixel_w/width,pixel_h/height),1,4) : s.render_scale);
++    scale_changed = has_game && scale != s.render_scale;
++    if (scale_changed && !s.allocate_screen(scale)) return false;
++#endif
++    if (update_game || scale_changed ||
++        (has_game && s.screen_ready && settings.accurate_textures != s.accurate_textures)) {
+         s.model2.set_polygon_scanlines(settings.accurate_textures);
+-        if (!s.model2.encode(command,s.screen,width,height,video)) { s.error = s.model2.error(); return false; }
++        if (!s.model2.encode(command,s.screen,width,height,video,s.render_scale)) { s.error = s.model2.error(); return false; }
+         s.accurate_textures = settings.accurate_textures; s.screen_ready = true; ++s.counts.game_frames;
+     }
+     if (drawable) {
+@@ -209,11 +261,13 @@
+     auto &s = *impl_;
+     if (!s.screen_ready || !s.screen) { s.error = "Metal capture has no game frame"; return false; }
+     if (!wait_idle()) return false;
+-    std::vector<uint32_t> pixels(size_t(width) * height);
+-    [s.screen getBytes:pixels.data() bytesPerRow:width * 4 fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
++    const size_t rendered_width = s.screen.width, rendered_height = s.screen.height;
++    std::vector<uint32_t> pixels(rendered_width * rendered_height);
++    [s.screen getBytes:pixels.data() bytesPerRow:rendered_width * 4
++            fromRegion:MTLRegionMake2D(0,0,rendered_width,rendered_height) mipmapLevel:0];
+     std::ofstream file(path,std::ios::binary);
+     if (!file) { s.error = "Cannot open Metal capture: " + path.string(); return false; }
+-    file << "P6\n" << width << " " << height << "\n255\n";
++    file << "P6\n" << rendered_width << " " << rendered_height << "\n255\n";
+     for (const auto pixel : pixels) {
+         const char rgb[] = {char(pixel >> 16),char(pixel >> 8),char(pixel)};
+         file.write(rgb,sizeof rgb);
+--- /dev/null
++++ b/src/app/rally_motion/arcade_motion.hpp
+@@ -0,0 +1,185 @@
++/*
++BSD 3-Clause License
++
++Copyright (c) 2026, Ben Templeman and contributors
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions are met:
++
++1. Redistributions of source code must retain the above copyright notice, this
++   list of conditions and the following disclaimer.
++
++2. Redistributions in binary form must reproduce the above copyright notice,
++   this list of conditions and the following disclaimer in the documentation
++   and/or other materials provided with the distribution.
++
++3. Neither the name of the copyright holder nor the names of its
++   contributors may be used to endorse or promote products derived from
++   this software without specific prior written permission.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++*/
++#pragma once
++#include "runtime/geo.h"
++#include "motion.hpp"
++#include <map>
++#include <tuple>
++namespace app {
++class ArcadeMotion {
++    // Object identities come from the arcade decoder, not XBLA addresses.
++    using O = rt::Geo::MotionObject;
++    using S = rt::Geo::MotionSnapshot;
++    using Key = std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>;
++    static Key key(const O& x) {
++        return {x.slot,x.opcode,x.texture_points,x.texture_header,x.model,x.count,x.mode};
++    }
++    static Key relative_key(const S& s,const O& x) {
++        // Model 2 read_start is a byte address; the decoder slot is a word
++        // index after reading the opcode. A relocated list keeps relative
++        // command positions. Keep the complete draw signature in the key.
++        auto k=key(x);
++        std::get<0>(k)=(x.slot - ((s.start & 0x1ffffu)/4)) & 0x7fffu;
++        return k;
++    }
++    static Key signature(const O& x) {
++        auto k=key(x);
++        std::get<0>(k)=0; // Draw signature without its physical slot.
++        return k;
++    }
++    std::unique_ptr<S> current_;
++    std::vector<O> start_, work_;
++    uint64_t frame_ = 0;
++    bool valid_ = false;
++public:
++    enum Status : unsigned { Off, FilteredScene, NoCapture, Warmup, TickGap, RasterChange,
++        TooFewMatches, NoCameraConsensus, CameraJump, RotationCut, Ready, InvalidPhase, PartialLocal };
++private:
++    Status status_ = Warmup;
++    Status ready_status_ = Ready;
++    unsigned objects_ = 0, matches_ = 0;
++public:
++    void clear(Status why=Off) {
++        current_.reset(); start_.clear(); work_.clear(); valid_=false;
++        status_=why; objects_=matches_=0;
++    }
++    uint64_t diagnostic() const {
++        return unsigned(status_) | (uint64_t(std::min(objects_,1023u)) << 4)
++            | (uint64_t(std::min(matches_,1023u)) << 14);
++    }
++    void push(uint64_t frame, std::unique_ptr<S> next) {
++        valid_=false;
++        matches_=0;
++        if(!next) { clear(NoCapture); return; }
++        objects_=static_cast<unsigned>(next->objects.size());
++        status_=!current_ ? Warmup : frame!=frame_+1 ? TickGap : RasterChange;
++        if(current_ && frame==frame_+1 && current_->wide_margin==next->wide_margin &&
++           current_->raster.master_z_clip==next->raster.master_z_clip) {
++            const bool relocated=(current_->start & 0x1ffffu)!=(next->start & 0x1ffffu);
++            const auto match_key=[&](const S& s,const O& x) {
++                return relocated ? relative_key(s,x) : key(x);
++            };
++            std::map<Key,const O*> by_key;
++            for(const auto& x:current_->objects) {
++                auto [it, fresh]=by_key.emplace(match_key(*current_,x),&x);
++                if(!fresh) it->second=nullptr;
++            }
++            std::map<Key,unsigned> uses;
++            for(const auto& x:next->objects) ++uses[match_key(*next,x)];
++            // First pair by exact command identity. Then recover commands
++            // shifted by a list insertion/removal, only for signatures that
++            // occur exactly once on both sides. Never guess for repeated cars.
++            std::map<Key,const O*> previous_unique;
++            std::map<Key,unsigned> next_uses;
++            for(const auto& x:current_->objects) {
++                auto [it,fresh]=previous_unique.emplace(signature(x),&x);
++                if(!fresh) it->second=nullptr;
++            }
++            for(const auto& x:next->objects) ++next_uses[signature(x)];
++            motion::Snapshot a{},b{};
++            start_=next->objects;
++            unsigned n=0;
++            for(auto& x:start_) {
++                const auto k=match_key(*next,x);
++                auto it=by_key.find(k);
++                const O* old=it!=by_key.end() && uses[k]==1 ? it->second : nullptr;
++                if(!old && next_uses[signature(x)]==1) {
++                    const auto unique=previous_unique.find(signature(x));
++                    if(unique!=previous_unique.end()) old=unique->second;
++                }
++                if(!old || !motion::finite(old->matrix) || !motion::finite(x.matrix)) continue;
++                const auto& y=old->matrix;
++                a.objects.push_back({n,0,y}); b.objects.push_back({n++,0,x.matrix});
++                x.matrix=y;
++            }
++            matches_=n;
++            auto camera=n>=3 ? motion::camera_shift(a,b) : std::nullopt;
++            // Allow a small spread during turns (translation is only an
++            // approximation), only when most of the display list matched.
++            if(!camera && n>=8 && n*4>=next->objects.size()*3)
++                camera=motion::camera_shift(a,b,.35f);
++            if(n<3 || n<next->objects.size()/2) status_=TooFewMatches;
++            else {
++                // A turn can give distant objects different apparent
++                // translations even when the scene remains continuous.
++                // Keep the cut check, then use a tighter per-object limit
++                // if those translations do not agree.
++                unsigned stable=0, local=0;
++                for(size_t i=0;i<a.objects.size();++i) {
++                    const auto& old=a.objects[i].matrix;
++                    const auto& now=b.objects[i].matrix;
++                    bool rotation_ok=true, local_ok=true;
++                    for(unsigned j=0;j<9;++j) {
++                        const float delta=std::abs(old[j]-now[j]);
++                        rotation_ok &= delta<=.25f;
++                        local_ok &= delta<=.08f;
++                    }
++                    for(unsigned j=9;j<12;++j) local_ok &= std::abs(old[j]-now[j])<=8.f;
++                    stable+=rotation_ok;
++                    local+=local_ok;
++                }
++                if(stable<=n/2) status_=RotationCut;
++                else if(camera && !std::all_of(camera->begin(),camera->end(),[](float v){return std::abs(v)<=8.f;}))
++                    status_=CameraJump;
++                else if(!camera && local<=n/2) status_=NoCameraConsensus;
++                else {
++                    bool moving=false;
++                    for(size_t i=0;i<start_.size();++i) {
++                        auto& src=start_[i].matrix;
++                        const auto& dst=next->objects[i].matrix;
++                        const float rotation_limit=camera ? .25f : .08f;
++                        bool safe=motion::finite(src) && motion::finite(dst);
++                        for(unsigned j=0;j<9;++j) safe &= std::abs(dst[j]-src[j])<=rotation_limit;
++                        for(unsigned j=9;j<12;++j)
++                            safe &= std::abs(dst[j]-src[j]-(camera ? (*camera)[j-9] : 0.f))<=8.f;
++                        if(!safe) src=dst;
++                        else moving |= src!=dst;
++                    }
++                    valid_=moving;
++                    ready_status_=camera ? Ready : PartialLocal;
++                    status_=valid_ ? ready_status_ : NoCameraConsensus;
++                }
++            }
++        }
++        current_=std::move(next);
++        frame_=frame;
++    }
++    std::optional<std::vector<rt::GeoPoly>> picture(const rt::Geo& geo,float t) {
++        if(!valid_) return {};
++        if(!std::isfinite(t) || t<0 || t>=1) { status_=InvalidPhase; return {}; }
++        status_=ready_status_;
++        work_=current_->objects;
++        for(size_t i=0;i<work_.size();++i)
++            work_[i].matrix=motion::interpolate(start_[i].matrix,work_[i].matrix,t);
++        return geo.replay_motion(*current_,work_);
++    }
++};
++}
+--- /dev/null
++++ b/src/app/rally_motion/motion.hpp
+@@ -0,0 +1,107 @@
++/*
++BSD 3-Clause License
++
++Copyright (c) 2026, Ben Templeman and contributors
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions are met:
++
++1. Redistributions of source code must retain the above copyright notice, this
++   list of conditions and the following disclaimer.
++
++2. Redistributions in binary form must reproduce the above copyright notice,
++   this list of conditions and the following disclaimer in the documentation
++   and/or other materials provided with the distribution.
++
++3. Neither the name of the copyright holder nor the names of its
++   contributors may be used to endorse or promote products derived from
++   this software without specific prior written permission.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++*/
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++namespace motion {
++constexpr double hz = 57.52;
++using Matrix = std::array<float, 12>;
++struct Object { uint32_t model, texture; Matrix matrix; };
++struct Snapshot {
++    uint64_t frame, scene;
++    double simulation_time;
++    std::vector<Object> objects;
++};
++struct Sample { uint64_t older, newer; double display_time, fraction; };
++inline std::optional<Sample> sample(const Snapshot& a, const Snapshot& b, double display) {
++    const double step = b.simulation_time - a.simulation_time;
++    if (a.scene != b.scene || b.frame <= a.frame || b.frame-a.frame != 1 ||
++        !std::isfinite(display) || !std::isfinite(step) || step <= 0 ||
++        display < b.simulation_time || display >= b.simulation_time + step)
++        return {};
++    return Sample{a.frame,b.frame,display,std::clamp((display-b.simulation_time)/step,0.,1.)};
++}
++inline bool finite(const Matrix& m) {
++    return std::all_of(m.begin(),m.end(),[](float x){return std::isfinite(x);});
++}
++// Conservative first-stage matching: uniquely identified models only.
++// Repeated models stay at the latest transform until camera-aware matching is available.
++inline std::optional<size_t> unique(const std::vector<Object>& v,const Object& x) {
++    std::optional<size_t> found;
++    for(size_t i=0;i<v.size();++i)
++        if(v[i].model==x.model && v[i].texture==x.texture) {
++            if(found) return {};
++            found=i;
++        }
++    return found;
++}
++using Shift = std::array<float,3>;
++// A consensus translation is useful only when independent unique anchors agree.
++inline std::optional<Shift> camera_shift(const Snapshot& a,const Snapshot& b,float tolerance=.1f) {
++    std::vector<Shift> candidates;
++    for(const auto& x:b.objects) {
++        auto p=unique(a.objects,x);
++        if(!p || !unique(b.objects,x) || !finite(x.matrix) || !finite(a.objects[*p].matrix))
++            continue;
++        const auto& y=a.objects[*p].matrix;
++        candidates.push_back({x.matrix[9]-y[9],x.matrix[10]-y[10],x.matrix[11]-y[11]});
++    }
++    if(candidates.size()<3) return {};
++    Shift median{};
++    for(size_t k=0;k<3;++k) {
++        std::vector<float> axis;
++        for(const auto& c:candidates) axis.push_back(c[k]);
++        auto middle=axis.begin()+axis.size()/2;
++        std::nth_element(axis.begin(),middle,axis.end());
++        median[k]=*middle;
++    }
++    size_t agrees=0;
++    for(const auto& c:candidates) {
++        float error=0;
++        for(size_t k=0;k<3;++k) error=std::max(error,std::abs(c[k]-median[k]));
++        agrees+=error<=tolerance;
++    }
++    return agrees>candidates.size()/2 ? std::optional<Shift>(median) : std::nullopt;
++}
++inline Matrix interpolate(const Matrix& a,const Matrix& b,float t) {
++    if (!finite(a) || !finite(b) || !std::isfinite(t)) return b;
++    for(size_t i=0;i<9;++i) if(std::abs(a[i]-b[i])>0.25f) return b;
++    t=std::clamp(t,0.f,1.f);
++    Matrix m;
++    for(size_t i=0;i<m.size();++i) m[i]=std::lerp(a[i],b[i],t);
++    return m;
++}
++}
+--- a/src/app/segarally_controls.cpp
++++ b/src/app/segarally_controls.cpp
+@@ -42,7 +42,15 @@
+     std::array<float,action_count> values{};
+     for(size_t i=0;i<action_count;++i) {
+         const auto &b=s.bindings[i];
+-        values[i]=std::max(((b.key!=SDL_SCANCODE_UNKNOWN && input.keys[size_t(b.key)]) || touch[i])?1.f:0.f,travel(input,b.pad,s));
++#ifdef SEGARALLY_IOS
++        const bool back_binding=b.pad.kind==PadInput::Button && b.pad.index==SDL_GAMEPAD_BUTTON_BACK;
++        const float pad=i==at(Action::Coin)
++            ? (input.connected && s.gamepad_enabled && input.buttons[SDL_GAMEPAD_BUTTON_BACK] ? 1.f : 0.f)
++            : (back_binding ? 0.f : travel(input,b.pad,s));
++#else
++        const float pad=travel(input,b.pad,s);
++#endif
++        values[i]=std::max(((b.key!=SDL_SCANCODE_UNKNOWN && input.keys[size_t(b.key)]) || touch[i])?1.f:0.f,pad);
+     }
+     return values;
+ }
+@@ -252,13 +260,30 @@
+ bool Controls::take_menu_request() {const bool result=menu_request_;menu_request_=false;return result;}
+ void Controls::begin_binding(Action a,Source source) {
+     if(!action_valid(a)) return;
++#ifdef SEGARALLY_IOS
++    if (a==Action::Coin && source==Source::Gamepad) return; // Select stays reserved for Coin.
++#endif
+     capture_action_=a;capture_source_=source;capture_blocked_=raw_;capturing_=true;suppress_held();
+ }
++#ifdef SEGARALLY_IOS
++void Controls::assign_guide(Action action) {
++    if (!action_valid(action) || action == Action::Coin) return;
++    for (auto &binding : mapper.settings.bindings) {
++        if (binding.pad.kind==PadInput::Button && binding.pad.index==SDL_GAMEPAD_BUTTON_GUIDE)
++            binding.pad={};
++    }
++    mapper.settings.bindings[at(action)].pad={PadInput::Button,SDL_GAMEPAD_BUTTON_GUIDE,1};
++    cancel_binding();
++}
++#endif
+ void Controls::cancel_binding() {capturing_=false;suppress_held();}
+ void Controls::capture_snapshot() {
+     if(!capturing_ || capture_source_!=Source::Gamepad || !raw_.connected || !mapper.settings.gamepad_enabled) return;
+     for(size_t i=0;i<raw_.buttons.size();++i) {
+         if(!raw_.buttons[i]) capture_blocked_.buttons[i]=false;
++#ifdef SEGARALLY_IOS
++        if (i==SDL_GAMEPAD_BUTTON_BACK) continue;
++#endif
+         if(raw_.buttons[i] && !capture_blocked_.buttons[i] && i!=SDL_GAMEPAD_BUTTON_NORTH) {
+             mapper.settings.bindings[at(capture_action_)].pad={PadInput::Button,int(i),1};cancel_binding();return;
+         }
+--- a/src/app/segarally_controls.h
++++ b/src/app/segarally_controls.h
+@@ -79,6 +79,9 @@
+     std::string device_name() const;
+     bool take_menu_request(); // Y rising edge, never cabinet Start/Back.
+     void begin_binding(Action,Source);
++#ifdef SEGARALLY_IOS
++    void assign_guide(Action);
++#endif
+     void cancel_binding();
+     bool binding() const {return capturing_;}
+     Action binding_action() const {return capture_action_;}
+--- a/src/app/segarally_display.cpp
++++ b/src/app/segarally_display.cpp
+@@ -345,6 +345,13 @@
+         if (ImGui::RadioButton("Smooth",settings.linear_filter)) settings.linear_filter=true;
+         ImGui::SameLine();if (ImGui::RadioButton("Sharp",!settings.linear_filter)) settings.linear_filter=false;
+         ImGui::SetItemTooltip("Choose smooth or sharp scaling when CRT effects are off.");
++#ifdef SEGARALLY_IOS
++        const char *const resolutions[]{"Arcade (496 x 384)", "2x (992 x 768)", "3x (1488 x 1152)",
++                                      "4x (1984 x 1536)", "Auto (device size)"};
++        int resolution = settings.render_scale ? settings.render_scale - 1 : 4;
++        if (ImGui::Combo("Rendering resolution",&resolution,resolutions,5))
++            settings.render_scale = resolution == 4 ? 0 : resolution + 1;
++#endif
+         ImGui::Checkbox("Integer scale",&settings.integer_scale);
+         ImGui::SetItemTooltip("Use whole-number scaling to keep pixels evenly sized.");
+         ImGui::Checkbox("Accurate textures",&settings.accurate_textures);
+@@ -395,7 +402,10 @@
+                         if (s.touch_interface?ImGui::Button("Clear##key",ImVec2(-1,0)):ImGui::SmallButton("Clear##key"))
+                             controls.clear_binding(action,segarally::Source::Keyboard);
+                         ImGui::PopID();ImGui::TableNextColumn();ImGui::PushID("Controller");ImGui::TextUnformatted("Controller");
+-                        const auto padname=segarally::describe(binding.pad);
++                        auto padname=segarally::describe(binding.pad);
++#ifdef SEGARALLY_IOS
++                        if (action == segarally::Action::Coin) padname = "Select (Coin)";
++#endif
+                         const bool can_bind_pad=options.gamepad_enabled && controls.connected();
+                         ImGui::BeginDisabled(!can_bind_pad);
+                         if (ImGui::Button(padname.c_str(),ImVec2(-1,0))) {
+@@ -404,6 +414,13 @@
+                         if (!can_bind_pad && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                             ImGui::SetTooltip("Connect and enable a controller before assigning a binding.");
+                         ImGui::EndDisabled();
++#ifdef SEGARALLY_IOS
++                        if (action != segarally::Action::Coin && can_bind_pad &&
++                            ImGui::Button("Assign Guide",ImVec2(-1,0))) {
++                            controls.assign_guide(action);s.isolate_input();
++                        }
++                        if (action != segarally::Action::Coin)
++#endif
+                         if (s.touch_interface?ImGui::Button("Clear##pad",ImVec2(-1,0)):ImGui::SmallButton("Clear##pad"))
+                             controls.clear_binding(action,segarally::Source::Gamepad);
+                         ImGui::PopID();
+--- a/src/app/segarally_display.h
++++ b/src/app/segarally_display.h
+@@ -16,6 +16,9 @@
+     CrtSettings crt{};
+     bool linear_filter = true; // Preserve the existing linear presentation.
+     bool integer_scale = false;
++#ifdef SEGARALLY_IOS
++    int render_scale = 1; // Zero selects the drawable-sized integer render target.
++#endif
+     bool accurate_textures = false;
+ };
+ 
+--- a/src/app/segarally_display_preferences.h
++++ b/src/app/segarally_display_preferences.h
+@@ -55,6 +55,9 @@
+ }
+ 
+ inline bool equal(const DisplaySettings &a, const DisplaySettings &b) {
++#ifdef SEGARALLY_IOS
++    if(a.render_scale!=b.render_scale)return false;
++#endif
+     return a.crt.enabled == b.crt.enabled && a.crt.scanlines == b.crt.scanlines &&
+         a.crt.mask == b.crt.mask && a.crt.glow == b.crt.glow &&
+         a.crt.curvature == b.crt.curvature && a.crt.chromatic == b.crt.chromatic &&
+@@ -62,6 +65,9 @@
+         a.accurate_textures == b.accurate_textures;
+ }
+ inline bool valid(const DisplaySettings &s) {
++#ifdef SEGARALLY_IOS
++    if(s.render_scale<0 || s.render_scale>4)return false;
++#endif
+     const std::array<float,5> v{s.crt.scanlines,s.crt.mask,s.crt.glow,s.crt.curvature,s.crt.chromatic};
+     const std::array<float,5> max{1,1,.5f,.15f,1};
+     for (size_t i=0;i<v.size();++i) if (!std::isfinite(v[i]) || v[i]<0 || v[i]>max[i]) return false;
+@@ -87,12 +93,23 @@
+             switch(i) {case 1:next.crt.scanlines=v;break;case 2:next.crt.mask=v;break;case 3:next.crt.glow=v;break;case 4:next.crt.curvature=v;break;case 5:next.crt.chromatic=v;break;default:break;}
+         }
+     }
++#ifdef SEGARALLY_IOS
++    if (in >> token) {
++        std::string scale;
++        if (token!="render_scale" || !(in>>scale) || scale.size()!=1 ||
++            scale[0]<'0' || scale[0]>'4') return false;
++        next.render_scale=scale[0]-'0';
++    }
++#endif
+     if ((in>>token) || !valid(next)) return false;
+     settings=next; return true;
+ }
+ inline std::string encode(const DisplaySettings &s) {
+     std::ostringstream out;out.imbue(std::locale::classic());out<<std::setprecision(std::numeric_limits<float>::max_digits10);
+     out<<"segarally-display-v1\nenabled "<<s.crt.enabled<<"\nscanlines "<<s.crt.scanlines<<"\nmask "<<s.crt.mask<<"\nglow "<<s.crt.glow<<"\ncurvature "<<s.crt.curvature<<"\nchromatic "<<s.crt.chromatic<<"\nlinear_filter "<<s.linear_filter<<"\ninteger_scale "<<s.integer_scale<<"\naccurate_textures "<<s.accurate_textures<<'\n';
++#ifdef SEGARALLY_IOS
++    out<<"render_scale "<<s.render_scale<<'\n';
++#endif
+     return out.str();
+ }
+ inline bool load(const std::filesystem::path &path, DisplaySettings &settings, std::string &error) {
+--- a/src/app/segarally_main.cpp
++++ b/src/app/segarally_main.cpp
+@@ -24,6 +24,11 @@
+ #endif
+ #include <SDL3/SDL.h>
+ #include <SDL3/SDL_main.h>
++#if defined(SEGARALLY_IOS) && defined(SEGARALLY_NATIVE_METAL)
++#include "app/rally_motion/arcade_motion.hpp"
++#include "runtime/video.h"
++#define SEGARALLY_IOS_MOTION 1
++#endif
+ #include <algorithm>
+ #include <array>
+ #include <cstdio>
+@@ -422,6 +427,16 @@
+             // must not be mistaken for a machine, renderer or pacing stall.
+             max_diagnostic_log=SDL_GetTicksNS()-now;
+         };
++#ifdef SEGARALLY_IOS_MOTION
++        app::ArcadeMotion motion;
++        auto *motion_geo = machine->motion_geo();
++        Uint64 next_motion_output = 0;
++        Uint64 source_start = 0;
++        Uint64 source_end = 0;
++        Uint64 previous_board_time = 0;
++        constexpr Uint64 output_period = 1'000'000'000 / 120;
++        constexpr Uint64 arcade_period = 17'384'562;
++#endif
+         while(!quit) {
+             const Uint64 input_start=audio_diagnostics?SDL_GetTicksNS():0;
+ #ifdef SEGARALLY_INPUT_RECORDING
+@@ -437,7 +452,11 @@
+                 // held pedal or the Settings-opening finger into ImGui's mouse.
+                 const bool blocked_pointer=touch.blocked_contacts();
+                 if(event.type==SDL_EVENT_FINGER_DOWN) {
+-                    if(!display.open() && focused && !background) {
++                    if(!display.open() && focused && !background
++#ifdef SEGARALLY_IOS
++                       && !controls.connected()
++#endif
++                    ) {
+                         touch.visible=true;
+                         touch_consumed=touch.down(event.tfinger.touchID,event.tfinger.fingerID,
+                             event.tfinger.x*touch_width,event.tfinger.y*touch_height,
+@@ -471,9 +490,20 @@
+                 if(event.type==SDL_EVENT_WINDOW_RESIZED || event.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event.type==SDL_EVENT_WINDOW_SAFE_AREA_CHANGED) touch_layout();
+             }
+             controls.poll();
++#ifdef SEGARALLY_IOS
++            if (controls.connected() && touch.visible) touch.cancel_all();
++            touch.visible = !controls.connected();
++#endif
+             if(input_transition) {controls.suppress_held();touch.clear();}
+             if(controls.take_menu_request() && focused && !background) display.set_open(!display.open());
+-            if(background) {controls.sample({},false);producer_at=0;SDL_Delay(20);continue;}
++            if(background) {
++#ifdef SEGARALLY_IOS_MOTION
++                motion.clear();
++                source_end = next_motion_output = previous_board_time = 0;
++                if (motion_geo) motion_geo->capture_motion(false);
++#endif
++                controls.sample({},false);producer_at=0;SDL_Delay(20);continue;
++            }
+             if(display_paused!=display.open()) {
+                 display_paused=display.open();touch.clear();audio.clear();producer_at=0;controls.suppress_held();
+                 if(!display_paused) {
+@@ -512,7 +542,25 @@
+             } else {controls.sample(touch_actions,false);touch.clear();}
+             if(audio_diagnostics) max_input=std::max(max_input,SDL_GetTicksNS()-input_start);
+             bool new_frame=false;
+-            if(!stopped && !quit && !display_paused) {
++#ifdef SEGARALLY_IOS_MOTION
++            const bool use_motion = native_metal && motion_geo && !reference && !unthrottled &&
++                !frame_limit && !instruction_limit && !stopped && !quit && !display_paused &&
++                focused && native_metal->supports_high_refresh();
++            if (!use_motion || input_transition) {
++                motion.clear();
++                source_end = next_motion_output = previous_board_time = 0;
++            }
++            if (motion_geo) motion_geo->capture_motion(use_motion);
++            const Uint64 frame_now = SDL_GetTicksNS();
++            const bool hold_source = use_motion && frame_now < source_end;
++            if (hold_source && frame_now < next_motion_output) {
++                SDL_DelayNS(std::min(source_end, next_motion_output) - frame_now);
++                continue;
++            }
++#else
++            constexpr bool hold_source = false;
++#endif
++            if(!stopped && !quit && !display_paused && !hold_source) {
+                 const uint64_t completed=machine->stats().instructions;
+                 if(instruction_limit && completed>=instruction_limit) {
+ #ifdef SEGARALLY_INPUT_RECORDING
+@@ -539,7 +587,21 @@
+                        a.reference_cycles!=b.reference_cycles || a.frames_rendered!=b.frames_rendered)
+                         throw std::runtime_error("Native software/GPU machines diverged before presentation");
+                 }
+-                if(outcome.reason==Machine::Reason::Frame) new_frame=true;
++                if(outcome.reason==Machine::Reason::Frame) {
++                    new_frame=true;
++#ifdef SEGARALLY_IOS_MOTION
++                    if (use_motion) {
++                        const auto frame = machine->stats();
++                        motion.push(frame.frames_rendered, motion_geo->take_motion());
++                        const Uint64 period = previous_board_time && frame.board_time_ns > previous_board_time
++                            ? frame.board_time_ns - previous_board_time : arcade_period;
++                        previous_board_time = frame.board_time_ns;
++                        source_start = start + frame.board_time_ns - std::min<Uint64>(frame.board_time_ns,period);
++                        source_end = start + frame.board_time_ns;
++                        if (!next_motion_output) next_motion_output = source_start;
++                    }
++#endif
++                }
+                 else if(outcome.reason!=Machine::Reason::Budget) {
+                     stopped=true;result=3;audio.clear();
+ #ifdef SEGARALLY_INPUT_RECORDING
+@@ -571,7 +633,13 @@
+                         if(producer_at) max_producer_gap=std::max(max_producer_gap,now-producer_at);
+                         producer_at=now;
+                     }
++#ifdef SEGARALLY_IOS
++                    auto amplified = samples;
++                    for (float &sample : amplified) sample = std::clamp(sample * 4.f,-1.f,1.f);
++                    audio.push(amplified);
++#else
+                     audio.push(samples);
++#endif
+                     if(audio_diagnostics) max_audio_push=std::max(max_audio_push,SDL_GetTicksNS()-push_start);
+                 }
+ #ifdef SEGARALLY_INPUT_RECORDING
+@@ -596,7 +664,14 @@
+ #endif
+             }
+             if(quit && !new_frame) break;
+-            if(!new_frame && !stopped && !display_paused) {diagnostic_log();continue;}
++            if(!new_frame && !hold_source && !stopped && !display_paused) {diagnostic_log();continue;}
++#ifdef SEGARALLY_IOS_MOTION
++            if (use_motion && new_frame && displayed && SDL_GetTicksNS() < next_motion_output) {
++                ++displayed;
++                diagnostic_log();
++                continue;
++            }
++#endif
+             const Uint64 presentation_start=audio_diagnostics?SDL_GetTicksNS():0;
+             if(show_display_controls && new_frame) {display.set_open(true);show_display_controls=false;}
+             display.set_touch_interface(touch.visible);
+@@ -606,8 +681,28 @@
+ #ifdef SEGARALLY_NATIVE_METAL
+             if(native_metal) {
+                 if(new_frame) ++displayed;
+-                if(!native_metal->render(machine->video(),display_settings,new_frame,displayed!=0,display,overlay))
+-                    throw std::runtime_error(native_metal->error());
++                bool update_game = new_frame;
++#ifdef SEGARALLY_IOS_MOTION
++                // A render override lives only while the GPU packs this frame.
++                std::optional<std::vector<rt::GeoPoly>> blended;
++                if (use_motion && source_end > source_start && !display.open()) {
++                    const Uint64 now = SDL_GetTicksNS();
++                    if (now > next_motion_output)
++                        next_motion_output += ((now - next_motion_output) / output_period) * output_period;
++                    const auto sample = std::clamp(next_motion_output,source_start,source_end);
++                    const float phase = float(sample-source_start) / float(source_end-source_start);
++                    if (phase < 1.f) blended = motion.picture(*motion_geo,phase);
++                    next_motion_output += output_period;
++                    if (blended && blended->empty()) blended.reset();
++                    update_game = true;
++                }
++                machine->video().set_render_polys(blended ? &*blended : nullptr);
++#endif
++                const bool rendered = native_metal->render(machine->video(),display_settings,update_game,displayed!=0,display,overlay);
++#ifdef SEGARALLY_IOS_MOTION
++                machine->video().set_render_polys(nullptr);
++#endif
++                if(!rendered) throw std::runtime_error(native_metal->error());
+             } else
+ #endif
+ #ifdef SEGARALLY_NATIVE_VULKAN
+@@ -683,7 +778,11 @@
+                 if(!stopped)terminal_kind=(frame_limit&&displayed>=frame_limit)?record::TerminalKind::FrameLimit:record::TerminalKind::InstructionLimit;
+ #endif
+             }
+-            if(!unthrottled && new_frame) {
++            if(!unthrottled && new_frame
++#ifdef SEGARALLY_IOS_MOTION
++                && !use_motion
++#endif
++            ) {
+                 // Pace the host to the machine's exact board time, without changing device clocks.
+                 const Uint64 deadline=start+stats.board_time_ns,now=SDL_GetTicksNS();
+                 if(audio_diagnostics && now>deadline) max_lateness=std::max(max_lateness,now-deadline);
+--- a/src/app/segarally_startup.cpp
++++ b/src/app/segarally_startup.cpp
+@@ -3,6 +3,7 @@
+ #include "app/segarally_platform_files.h"
+ #include <SDL3/SDL.h>
+ #include <chrono>
++#include <cstdlib>
+ #include <cstdio>
+ #include <fstream>
+ #include <memory>
+@@ -52,7 +53,10 @@
+ std::filesystem::path prepare_player_data(const std::filesystem::path &bundled,
+     const std::filesystem::path &saves,const std::filesystem::path &rom,bool interactive) {
+     namespace fs=std::filesystem;
+-    if(rom.empty() && fs::is_regular_file(bundled/"assets.json"))return bundled;
++    const bool has_bundled = fs::is_regular_file(bundled/"assets.json");
++#ifndef SEGARALLY_IOS
++    if(rom.empty() && has_bundled)return bundled;
++#endif
+     const fs::path root=saves/"imported-game",pointer=root/"current.txt";
+     if(fs::is_symlink(root) || fs::is_symlink(pointer))throw std::runtime_error("The game import folder must not be a symbolic link.");
+     fs::create_directories(root);
+@@ -65,6 +69,31 @@
+         }
+     }
+     fs::path selected_rom=rom;
++#ifdef SEGARALLY_IOS
++    bool from_downloads = false;
++    if(selected_rom.empty()) {
++        if(const char *directory = std::getenv("SEGARALLY_DOWNLOADS_DIR")) {
++            const fs::path downloads = fs::u8path(directory);
++            if (!fs::is_symlink(fs::symlink_status(downloads))) {
++                for(const char *name : {"srallycb-build.zip", "srallycb.zip", "srallyc.zip"}) {
++                    std::error_code error;
++                    const auto candidate = downloads/name;
++                    if(fs::is_regular_file(fs::symlink_status(candidate,error))) {
++                        selected_rom=candidate;
++                        from_downloads=true;
++                        break;
++                    }
++                }
++            }
++        }
++        if(selected_rom.empty() && has_bundled)return bundled;
++        if(selected_rom.empty()) {
++            if(interactive) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,"Sega Rally Native",
++                "Place your complete Revision B ZIP in Files > Sega Rally Native > Downloads, then reopen the app.",nullptr);
++            return {};
++        }
++    }
++#endif
+     if(selected_rom.empty()) {
+         if(!interactive)throw std::runtime_error("No imported game data. Use --rom FILE.zip or open the app to select your Sega Rally ZIP.");
+         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,"Sega Rally — choose your game",
+@@ -89,6 +118,12 @@
+             fprintf(stderr,"ROM import complete: verified_files=%u images=%zu\n",result.verified_files,result.images.size());
+             return result.directory;
+         }catch(const std::exception &error) {
++#ifdef SEGARALLY_IOS
++            if(from_downloads) {
++                if(interactive) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Sega Rally — Downloads import failed",error.what(),nullptr);
++                return has_bundled ? bundled : fs::path{};
++            }
++#endif
+             if(!interactive || !rom.empty())throw;
+             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Sega Rally — import failed",error.what(),nullptr);
+             selected_rom=choose_rom();
+--- a/src/runtime/geo.cpp
++++ b/src/runtime/geo.cpp
+@@ -1547,6 +1547,7 @@
+ GeoPtr Geo::geo_object_data(geo_state *geo, uint32_t opcode, GeoPtr input)
+ {
+ 	raster_state *raster = geo->raster;
++	const uint32_t object_slot = input.i;
+ 	uint32_t  tpa = *input++;     /* Texture Point Address */
+ 	uint32_t  tha = *input++;     /* Texture Header Address */
+ 	uint32_t  oba = *input++;     /* Object Address */
+@@ -1592,6 +1593,28 @@
+ 		/* Slow Polygon RAM */
+ 		obp = GeoPtr{geo->polygon_ram0, 0x8000, oba & 0x7fff};
+ 	}
++
++    if (motion_) {
++        MotionObject object{object_slot, opcode, tpa, tha, oba, obc, geo->mode, {}};
++        std::copy_n(geo->matrix, 12, object.matrix.begin());
++        motion_->objects.push_back(object);
++    }
++    // An override is scoped to this draw, so later 0x0c translations keep
++    // their original rotation and the game never sees a blended matrix.
++    struct Restore {
++        float *matrix;
++        std::array<float,12> original;
++        ~Restore() { if (matrix) std::copy(original.begin(), original.end(), matrix); }
++    } saved{};
++    if (override_at_ < overrides_.size()) {
++        const auto &o = overrides_[override_at_++];
++        if (o.slot == object_slot && o.opcode == opcode && o.model == oba &&
++            o.texture_points == tpa && o.texture_header == tha && o.count == obc && o.mode == geo->mode) {
++            saved.matrix = geo->matrix;
++            std::copy_n(geo->matrix, 12, saved.original.begin());
++            std::copy(o.matrix.begin(), o.matrix.end(), geo->matrix);
++        }
++    }
+ 
+ 	// if count == 0 then rolls over to max size
+ 	// Virtual On & Gunblade NY
+@@ -2186,8 +2209,46 @@
+ 	return input;
+ }
+ 
++Geo::Geo(const Geo &owner, MotionSnapshot &snap) : wide_margin_(snap.wide_margin),
++    buffer_(snap.words.data()), raster_(snap.raster), geo_(snap.geo) {
++    geo_.raster = &raster_;
++    // Never retain pointers to the original mutable raster or display list.
++    raster_.texture_rom = owner.raster_.texture_rom;
++    geo_.polygon_rom = owner.geo_.polygon_rom;
++#ifdef M2_DC_MEMORY
++    raster_.rom = owner.raster_.rom;
++    geo_.rom = owner.geo_.rom;
++#endif
++}
++
++std::vector<GeoPoly> Geo::replay_motion(const MotionSnapshot &snapshot,
++                                       std::span<const MotionObject> overrides) const {
++    auto scratch = std::make_unique<MotionSnapshot>(snapshot);
++    auto renderer = std::unique_ptr<Geo>(new Geo(*this, *scratch));
++    renderer->overrides_ = overrides;
++    renderer->parse(scratch->start);
++    return std::move(renderer->polys);
++}
++
+ void Geo::parse(uint32_t read_start)
+ {
++    if (capture_motion_) {
++        if (!motion_) motion_ = std::make_unique<MotionSnapshot>();
++        std::copy_n(buffer_, motion_->words.size(), motion_->words.begin());
++        motion_->raster = raster_;
++        motion_->geo = geo_;
++        motion_->geo.raster = nullptr;
++        motion_->geo.polygon_rom = nullptr;
++        motion_->raster.texture_rom = nullptr;
++#ifdef M2_DC_MEMORY
++        motion_->raster.rom = nullptr;
++        motion_->geo.rom = nullptr;
++#endif
++        motion_->start = read_start;
++        motion_->wide_margin = wide_margin_;
++        motion_->objects.clear();
++    }
++    override_at_ = 0;
+ 	uint32_t  address = (read_start & 0x1ffff)/4;
+ 	GeoPtr input = buf(address);
+ 	uint32_t  opcode;
+--- a/src/runtime/geo.h
++++ b/src/runtime/geo.h
+@@ -18,6 +18,9 @@
+ #include <cstdint>
+ #include <stdexcept>
+ #include <vector>
++#include <memory>
++#include <array>
++#include <span>
+ 
+ namespace rt {
+ 
+@@ -162,6 +165,16 @@
+     // read_start (the geometrizer's read-start register).
+     void parse(uint32_t read_start);
+ 
++    struct MotionObject {
++        uint32_t slot, opcode, texture_points, texture_header, model, count, mode;
++        std::array<float,12> matrix;
++    };
++    struct MotionSnapshot;
++    void capture_motion(bool enabled) { capture_motion_ = enabled; if (!enabled) motion_.reset(); }
++    std::unique_ptr<MotionSnapshot> take_motion() { return std::move(motion_); }
++    // Synchronous replay: immutable ROM backing belongs to the source Geo.
++    std::vector<GeoPoly> replay_motion(const MotionSnapshot &, std::span<const MotionObject>) const;
++
+     // This frame's output.
+     std::vector<GeoPoly> polys;       // kept polygons, in the order added
+     std::vector<uint32_t> pushed;     // every word handed to the rasterizer
+@@ -222,6 +235,15 @@
+         uint32_t polygon_ram1[0x8000] = {};
+     };
+ 
++    struct MotionSnapshot {
++        std::array<uint32_t,0x8000> words;
++        raster_state raster;
++        geo_state geo;
++        uint32_t start;
++        int wide_margin;
++        std::vector<MotionObject> objects;
++    };
++
+     int windows() const { return raster_.cur_window; } // after parse: the last window used
+     void zclip_w(uint32_t data) { raster_.master_z_clip = uint8_t(data); } // model2_3d_zclip_w
+     // Widescreen (enhancement, 0 = off): a full-width viewport's left and right
+@@ -230,6 +252,11 @@
+     void set_wide_margin(int pixels) { wide_margin_ = pixels; }
+ 
+ private:
++    Geo(const Geo &, MotionSnapshot &);
++    bool capture_motion_ = false;
++    std::unique_ptr<MotionSnapshot> motion_;
++    std::span<const MotionObject> overrides_;
++    size_t override_at_ = 0;
+     int wide_margin_ = 0;
+     std::vector<uint32_t> polygon_rom_;
+     std::vector<uint16_t> texture_rom_;
+--- a/src/runtime/model2a_machine.cpp
++++ b/src/runtime/model2a_machine.cpp
+@@ -404,6 +404,13 @@
+ #endif
+     return s;
+ }
++Geo *Model2AMachine::motion_geo() {
++#ifdef M2_SRALLY_VIDEO
++    return impl_->geo.get();
++#else
++    return nullptr;
++#endif
++}
+ Video &Model2AMachine::video() {
+ #ifdef M2_SRALLY_VIDEO
+     if (impl_->video) return impl_->video->video();
+--- a/src/runtime/model2a_machine.h
++++ b/src/runtime/model2a_machine.h
+@@ -9,6 +9,7 @@
+ 
+ namespace rt {
+ class Video;
++class Geo;
+ class Model2AMachine {
+ public:
+     struct Images {
+@@ -62,6 +63,7 @@
+     const Cpu &cpu() const;
+     const Model2ABus::Diagnostics &diagnostics() const;
+     Video &video();
++    Geo *motion_geo();
+     Model2AIO::Inputs &inputs();
+     std::vector<uint8_t> save_eeprom() const;
+     void load_eeprom(const std::vector<uint8_t> &image);
+--- a/src/runtime/video.cpp
++++ b/src/runtime/video.cpp
+@@ -580,6 +580,7 @@
+ }
+ 
+ const std::vector<GeoPoly> &Video::gpu_polys() const {
++    if (render_polys_) return *render_polys_;
+     static const std::vector<GeoPoly> empty;
+     return gpu_polys_ ? *gpu_polys_ : empty;
+ }
+--- a/src/runtime/video.h
++++ b/src/runtime/video.h
+@@ -179,6 +179,7 @@
+     }
+     bool system24_gpu_compatible() const;
+     const std::vector<GeoPoly> &gpu_polys() const;
++    void set_render_polys(const std::vector<GeoPoly> *polys) { render_polys_ = polys; }
+     int gpu_windows() const { return gpu_windows_; }
+     const VideoMem &gpu_mem() const { return gpu_mem_; }
+     int crtc_x() const { return crtc_x_; }
+@@ -288,6 +289,7 @@
+     std::vector<uint64_t> system24_tile_generations_;
+     uint64_t system24_palette_generation_ = 0;
+     const std::vector<GeoPoly> *gpu_polys_ = nullptr;
++    const std::vector<GeoPoly> *render_polys_ = nullptr;
+     VideoMem gpu_mem_{};
+     int gpu_windows_ = 0;
+     bool external_3d_ = false, desktop_ = false;
