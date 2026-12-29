@@ -53,7 +53,25 @@ if [[ -n "${SEGARALLY_PREBUILT_SDL:-}" ]]; then
         xcrun clang++ -std=c++20 -O2 -Isrc -Isrc/app/rally_motion             "$here/public-prebuild/tests/$name.cpp" src/runtime/geo.cpp -o "$scratch/$name"
         "$scratch/$name"
     done
-    for item in "$here/public-prebuild/tests/resolution.cpp" tests/test_segarally_display_preferences_ios.cpp; do
+    # The host SDK's libc++ disables floating from_chars. Replace the test's
+    # reference conversion with independently specified IEEE-754 values.
+    python3 - tests/test_segarally_display_preferences_ios.cpp "$scratch/parser-fixture.cpp" <<'END_PARSER_FIXTURE'
+import sys
+from pathlib import Path
+s=Path(sys.argv[1]).read_text()
+a=s.index('    for(const auto *text:{"0","-0"')
+b=s.index('    uint32_t state=',a)
+s=s[:a]+"""    const char *texts[]={"0","-0",".5","0.5","1.","5e-1","1e-40","1.40129846e-45","3.40282347e38"};
+    const uint32_t bits[]={0x0,0x80000000,0x3f000000,0x3f000000,0x3f800000,0x3f000000,0x116c2,0x1,0x7f7fffff};
+    for(unsigned i=0;i<sizeof(bits)/sizeof(*bits);++i) {
+        float value=0;
+        check(dp::parse_float(texts[i],value));
+        check(std::bit_cast<uint32_t>(value)==bits[i]);
+    }
+"""+s[b:]
+Path(sys.argv[2]).write_text(s)
+END_PARSER_FIXTURE
+    for item in "$here/public-prebuild/tests/resolution.cpp" "$scratch/parser-fixture.cpp"; do
         xcrun clang++ -std=c++20 -O2 -DSEGARALLY_IOS=1 -Isrc             -Iextern/sdl3/include "$item" -o "$scratch/resolution-test"
         "$scratch/resolution-test"
     done
