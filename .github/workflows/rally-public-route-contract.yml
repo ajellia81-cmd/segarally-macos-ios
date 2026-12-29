@@ -1,0 +1,22 @@
+name: Sega Rally Native public route contract
+on:
+  push:
+    branches: [rally-native-public-route]
+    paths: ['.github/workflows/rally-public-route-contract.yml', 'rally-native-ios/public-route/**']
+permissions:
+  contents: read
+concurrency:
+  group: rally-native-public-route-contract
+  cancel-in-progress: false
+jobs:
+  contract:
+    if: ${{ github.repository == 'ajellia81-cmd/segarally-macos-ios' && !github.event.repository.private }}
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify routing guards using synthetic responses
+        working-directory: rally-native-ios/public-route
+        run: python3 -B -m unittest -v test_route_contract
