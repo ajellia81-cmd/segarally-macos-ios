@@ -1,0 +1,80 @@
+name: Sega Rally Native owner-only IPA
+on:
+  workflow_dispatch:
+    inputs:
+      input_draft_id:
+        description: Dedicated private Revision B draft release ID
+        required: true
+        type: string
+      owner_only_confirmed:
+        description: Private destination access remains limited to the owner
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rally-native-owner-build
+  cancel-in-progress: false
+jobs:
+  ios:
+    if: >-
+      ${{ github.repository == 'ajellia81-cmd/segarally-macos-ios' &&
+           !github.event.repository.private && github.ref == 'refs/heads/main' &&
+           github.actor == 'ajellia81-cmd' && github.triggering_actor == 'ajellia81-cmd' &&
+           github.run_attempt == 1 && inputs.owner_only_confirmed }}
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    environment: rally-private-transport-probe
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare pinned public sources
+        run: bash rally-native-ios/public-route/prepare-game-source.sh
+      - name: Restore verified public SDL package from public build
+        uses: actions/download-artifact@v4
+        with:
+          name: sdl3-iphoneos-arm64-xcode16.4
+          run-id: 52557507997
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/rally-native-owner-${{ github.run_id }}/sdl-package
+      - name: Verify SDL and SDK compatibility
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/rally-native-owner-$GITHUB_RUN_ID"
+          tarball="$base/sdl-package/sdl-iphoneos.tar.gz"
+          python3 -B rally-native-ios/public-prebuild/verify-public-archive.py "$tarball" bab1d3033872b4790900390cbad22766ba56d8a21963586dae743ba65bb8ed6d
+          mkdir "$base/sdl"
+          tar -xzf "$tarball" -C "$base/sdl"
+          config="$(bash rally-native-ios/public-prebuild/check-sdl.sh "$base/sdl")"
+          printf 'SEGARALLY_PREBUILT_SDL=%s\n' "$config" >> "$GITHUB_ENV"
+      - name: Read the verified single-use Revision B ZIP
+        env:
+          RALLY_PRIVATE_DELIVERY_TOKEN: ${{ secrets.RALLY_PRIVATE_DELIVERY_TOKEN }}
+          RALLY_INPUT_DRAFT_ID: ${{ inputs.input_draft_id }}
+        run: |
+          python3 -B rally-native-ios/public-route/game_transport.py fetch "$RALLY_INPUT_DRAFT_ID" "$RUNNER_TEMP/rally-native-owner-$GITHUB_RUN_ID/srallycb-build.zip"
+      - name: Build native iPhoneOS app without publishing build logs
+        run: |
+          set -euo pipefail
+          umask 077
+          stage="$RUNNER_TEMP/rally-native-owner-$GITHUB_RUN_ID"
+          if ! bash rally-native-ios/build-private-ipa.sh "$stage/source" "$stage/srallycb-build.zip" final > "$stage/build.log" 2>&1; then
+            echo 'Native build failed. Game-derived build logs were held only in the temporary workspace.'
+            exit 1
+          fi
+          echo 'Native package built and validated.'
+      - name: Deliver verified IPA only to the owner-only private draft
+        env:
+          RALLY_PRIVATE_DELIVERY_TOKEN: ${{ secrets.RALLY_PRIVATE_DELIVERY_TOKEN }}
+          RALLY_INPUT_DRAFT_ID: ${{ inputs.input_draft_id }}
+        run: |
+          python3 -B rally-native-ios/public-route/game_transport.py deliver "$RALLY_INPUT_DRAFT_ID" "$RUNNER_TEMP/rally-native-owner-$GITHUB_RUN_ID/source/build/final/SegaRallyNative-unsigned.ipa"
+      - name: Remove local game inputs and outputs
+        if: always()
+        run: |
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]] && rm -rf -- "$RUNNER_TEMP/rally-native-owner-$GITHUB_RUN_ID"

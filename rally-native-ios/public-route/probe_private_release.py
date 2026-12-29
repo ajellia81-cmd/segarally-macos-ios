@@ -24,7 +24,7 @@ def request(url, *, method="GET", token=None, data=None, mime=None,
     parts = urlsplit(url)
     allowed = {"api.github.com", "uploads.github.com"}
     if not token:
-        allowed.add("release-assets.githubusercontent.com")
+        allowed.update(("github.com", "release-assets.githubusercontent.com"))
     if parts.scheme != "https" or parts.netloc not in allowed or parts.fragment:
         raise RuntimeError("Unexpected transport host")
     headers = {"Accept": accept, "User-Agent": "Sega-Rally-Native-route-probe"}
