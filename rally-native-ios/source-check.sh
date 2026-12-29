@@ -18,14 +18,14 @@ fetch ocornut/imgui f1cc2ae15e53a861a874c3034aae6798fde194ab extern/imgui
 fetch ip7z/7zip 0766b733fe3e06dd2a7f9a3cfbf2108ac73abd17 extern/lzma
 xcodebuild -version
 xcrun --sdk iphoneos --show-sdk-version
-cmake -S platform/segarally -B "$scratch/build" -G Xcode \
+cmake -S platform/segarally -B "$scratch/source/build/iphoneos-fixture" -G Xcode \
     -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
     -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_OSX_ARCHITECTURES=arm64 \
     -DSEGARALLY_FRONTEND_COMPILE_ONLY=ON -DSEGARALLY_NATIVE_METAL=ON \
     -DSEGARALLY_SOUND=ON -DSEGARALLY_INPUT_RECORDING=OFF -DSEGARALLY_IOS_SIGNING=OFF \
     -DSEGARALLY_IOS_BUNDLE_ID=com.segarally.native.ios
-cmake --build "$scratch/build" --config Release --target segarally_frontend_compile --parallel 3
-python3 - "$scratch/build" <<'PY'
+cmake --build "$scratch/source/build/iphoneos-fixture" --config Release --target segarally_frontend_compile --parallel 3
+python3 - "$scratch/source/build/iphoneos-fixture" <<'PY'
 from pathlib import Path
 import plistlib, sys
 root = Path(sys.argv[1])

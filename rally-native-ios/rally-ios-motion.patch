@@ -29,6 +29,15 @@
      target_compile_definitions(${HOST_TARGET} PRIVATE SEGARALLY_IOS=1)
      # The shared original PNG is the only committed icon. Xcode compiles the
      # derived asset catalog before signing; never inject resources after signing.
+@@ -211,7 +213,7 @@
+             XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO"
+             XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "")
+     endif()
+-    target_link_libraries(${HOST_TARGET} PRIVATE "-framework UIKit" "-framework Foundation")
++    target_link_libraries(${HOST_TARGET} PRIVATE "-framework UIKit" "-framework Foundation" "-framework GameController")
+ else()
+     add_executable(${HOST_TARGET} ${SOURCES})
+     set(ASSET_DEST "$<TARGET_FILE_DIR:${HOST_TARGET}>/assets")
 @@ -389,7 +391,7 @@
          VERBATIM COMMENT "Verify and package personally imported Sega Rally assets")
      endif()
@@ -50,7 +59,45 @@
          <string>UIInterfaceOrientationLandscapeRight</string>
 --- a/platform/segarally/ios/bootstrap.mm
 +++ b/platform/segarally/ios/bootstrap.mm
-@@ -27,6 +27,10 @@
+@@ -1,6 +1,7 @@
+ // SDL3 scene startup follows the working Daytona/Sega Rally iOS bootstrap.
+ #import <Foundation/Foundation.h>
+ #import <UIKit/UIKit.h>
++#import <GameController/GameController.h>
+ #ifndef SDL_MAIN_HANDLED
+ #define SDL_MAIN_HANDLED
+ #endif
+@@ -13,6 +14,29 @@
+ #include <unistd.h>
+ 
+ extern int segarally_host_main(int argc, char **argv);
++
++bool RallyBackboneSelect(const char *sdlName)
++{
++    NSString *name = sdlName ? [NSString stringWithUTF8String:sdlName] : @"";
++    NSArray<GCController *> *controllers = GCController.controllers;
++    GCController *match = nil;
++    for (GCController *controller in controllers) {
++        NSString *identity = [NSString stringWithFormat:@"%@ %@", controller.vendorName, controller.productCategory];
++        if ([identity rangeOfString:@"backbone" options:NSCaseInsensitiveSearch].location == NSNotFound)
++            continue;
++        if (match) return false;
++        match = controller;
++    }
++    if (!match || (controllers.count != 1 &&
++        [name rangeOfString:@"backbone" options:NSCaseInsensitiveSearch].location == NSNotFound))
++        return false;
++    GCControllerButtonInput *options = match.extendedGamepad.buttonOptions;
++    GCControllerButtonInput *share = match.physicalInputProfile.buttons[@"Button Share"];
++    if (options.isBoundToSystemGesture) options.preferredSystemGestureState = GCSystemGestureStateDisabled;
++    if (share.isBoundToSystemGesture) share.preferredSystemGestureState = GCSystemGestureStateDisabled;
++    return options.isPressed || share.isPressed;
++}
++
+ 
+ static int app_main(int argc, char **argv)
+ {
+@@ -27,6 +51,10 @@
              return 1;
          }
          [work setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
@@ -61,7 +108,7 @@
          NSString *assets = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"assets"];
          setenv("SEGARALLY_DATA_DIR", assets.fileSystemRepresentation, 1);
          setenv("SEGARALLY_SAVE_DIR", work.path.fileSystemRepresentation, 1);
-@@ -57,19 +61,12 @@
+@@ -57,19 +85,12 @@
  
  int main(int argc, char **argv)
  {
@@ -127,28 +174,29 @@
      id<MTLDevice> device = nil;
      id<MTLCommandQueue> queue = nil;
      id<MTLTexture> screen = nil;
-@@ -35,6 +49,20 @@
+@@ -35,6 +49,21 @@
      MetalModel2 model2;
      MetalCrt crt;
      bool screen_ready = false, accurate_textures = false;
-+    int render_scale = 1;
++    int render_scale = 1, logical_width = width;
 +
-+    bool allocate_screen(int scale) {
++    bool allocate_screen(int scale, int game_width, int pixel_width, int pixel_height) {
 +        auto *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-+            width:width * scale height:height * scale mipmapped:NO];
++            width:pixel_width height:pixel_height mipmapped:NO];
 +        desc.storageMode = MTLStorageModeShared;
 +        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 +        auto texture = [device newTextureWithDescriptor:desc];
 +        if (!texture) { error = "Metal game texture creation failed"; return false; }
 +        screen = texture;
 +        render_scale = scale;
++        logical_width = game_width;
 +        screen_ready = false;
 +        return true;
 +    }
      Stats counts;
      std::string error;
  
-@@ -113,9 +141,19 @@
+@@ -113,9 +142,19 @@
  const std::string &MetalPresenter::error() const { return impl_->error; }
  MetalPresenter::Stats MetalPresenter::stats() const { return impl_->counts; }
  void *MetalPresenter::metal_device() const { return (__bridge void *)impl_->device; }
@@ -168,7 +216,7 @@
      s.model2.shutdown(); s.crt.shutdown(); s.plain = nil; s.nearest = s.linear = nil; s.screen = nil;
      s.queue = nil; s.layer = nil; s.device = nil;
      if (s.view) SDL_Metal_DestroyView(s.view);
-@@ -137,14 +175,20 @@
+@@ -137,14 +176,20 @@
  #endif
      s.layer.maximumDrawableCount = 3;
      s.queue = [s.device newCommandQueue];
@@ -178,7 +226,7 @@
 -    s.screen = [s.device newTextureWithDescriptor:desc];
 -    if (!s.queue || !s.screen) { s.error = "Metal queue or game texture creation failed"; shutdown(); return false; }
 +    if (!s.queue) { s.error = "Metal queue creation failed"; shutdown(); return false; }
-+    if (!s.allocate_screen(1)) { shutdown(); return false; }
++    if (!s.allocate_screen(1,width,width,height)) { shutdown(); return false; }
      if (!s.model2.init(s.device,MTLPixelFormatBGRA8Unorm)) { s.error = s.model2.error(); shutdown(); return false; }
      if (!s.crt.init(s.device,MTLPixelFormatBGRA8Unorm)) { s.error = s.crt.error(); shutdown(); return false; }
      if (!s.make_plain()) { shutdown(); return false; }
@@ -194,27 +242,59 @@
      return true;
  }}
  bool MetalPresenter::render(const rt::Video &video, DisplaySettings &settings, bool update_game,
-@@ -173,9 +217,17 @@
+@@ -173,21 +218,45 @@
      auto command = [s.queue commandBuffer];
      if (!command) { s.error = "Metal command buffer unavailable"; return false; }
      command.label = @"Sega Rally player frame";
 -    if (update_game || (has_game && s.screen_ready && settings.accurate_textures != s.accurate_textures)) {
-+    bool scale_changed = false;
++    bool scale_changed = false, native_pixels = false;
 +#ifdef SEGARALLY_IOS
-+    const int scale = settings.render_scale ? settings.render_scale :
-+        (drawable ? std::clamp(std::min(pixel_w/width,pixel_h/height),1,4) : s.render_scale);
-+    scale_changed = has_game && scale != s.render_scale;
-+    if (scale_changed && !s.allocate_screen(scale)) return false;
++    const int game_width = video.width();
++    native_pixels = settings.render_scale == 5 && drawable != nil;
++    const int scale = settings.render_scale >= 1 && settings.render_scale <= 4 ? settings.render_scale :
++        (native_pixels ? 1 : std::clamp(std::min(pixel_w/game_width,pixel_h/height),1,4));
++    const double fit = std::min(double(pixel_w)/game_width,double(pixel_h)/height);
++    const int render_w = native_pixels
++        ? (settings.widescreen ? pixel_w : std::clamp(int(std::lround(game_width*fit)),1,pixel_w))
++        : game_width*scale;
++    const int render_h = native_pixels
++        ? (settings.widescreen ? pixel_h : std::clamp(int(std::lround(height*fit)),1,pixel_h))
++        : height*scale;
++    scale_changed = has_game && (s.logical_width != game_width || s.render_scale != scale ||
++                    s.screen.width != NSUInteger(render_w) || s.screen.height != NSUInteger(render_h));
++    if (scale_changed && !s.allocate_screen(scale,game_width,render_w,render_h)) return false;
 +#endif
 +    if (update_game || scale_changed ||
 +        (has_game && s.screen_ready && settings.accurate_textures != s.accurate_textures)) {
          s.model2.set_polygon_scanlines(settings.accurate_textures);
 -        if (!s.model2.encode(command,s.screen,width,height,video)) { s.error = s.model2.error(); return false; }
-+        if (!s.model2.encode(command,s.screen,width,height,video,s.render_scale)) { s.error = s.model2.error(); return false; }
++        if (!s.model2.encode(command,s.screen,s.logical_width,height,video,s.render_scale,native_pixels)) { s.error = s.model2.error(); return false; }
          s.accurate_textures = settings.accurate_textures; s.screen_ready = true; ++s.counts.game_frames;
      }
      if (drawable) {
-@@ -209,11 +261,13 @@
+         const bool show_game = has_game && s.screen_ready;
+         if (show_game) {
+             const auto target = drawable.texture;
+-            float scale = std::min(float(target.width) / width,float(target.height) / height);
+-            if (settings.integer_scale && scale >= 1) scale = std::floor(scale);
+-            const uint32_t w = std::max(1u,uint32_t(width * scale)), h = std::max(1u,uint32_t(height * scale));
++            float scale = std::min(float(target.width) / s.logical_width,float(target.height) / height);
++            bool fill = false, integer_scale = settings.integer_scale;
++#ifdef SEGARALLY_IOS
++            fill = settings.widescreen && s.logical_width > width;
++            integer_scale = integer_scale && !fill && settings.render_scale != 5;
++#endif
++            if (integer_scale && scale >= 1) scale = std::floor(scale);
++            const uint32_t w = fill ? uint32_t(target.width) : std::max(1u,uint32_t(s.logical_width * scale));
++            const uint32_t h = fill ? uint32_t(target.height) : std::max(1u,uint32_t(height * scale));
+             const PixelViewport viewport{uint32_t((target.width-w)/2),uint32_t((target.height-h)/2),w,h};
+             if (settings.crt.enabled) {
+-                if (!s.crt.encode(command,s.screen,target,viewport,settings.crt,{width,height})) {
++                if (!s.crt.encode(command,s.screen,target,viewport,settings.crt,{uint32_t(s.logical_width),uint32_t(height)})) {
+                     s.error = s.crt.error(); return false;
+                 }
+             } else if (!s.present_plain(command,target,viewport,settings.linear_filter)) return false;
+@@ -209,11 +278,13 @@
      auto &s = *impl_;
      if (!s.screen_ready || !s.screen) { s.error = "Metal capture has no game frame"; return false; }
      if (!wait_idle()) return false;
@@ -231,6 +311,107 @@
      for (const auto pixel : pixels) {
          const char rgb[] = {char(pixel >> 16),char(pixel >> 8),char(pixel)};
          file.write(rgb,sizeof rgb);
+--- a/src/app/native/metal/model2_metal.h
++++ b/src/app/native/metal/model2_metal.h
+@@ -26,7 +26,7 @@
+     // This correctness implementation allocates full snapshots each frame;
+     // persistent upload rings and performance qualification are separate work.
+     bool encode(id<MTLCommandBuffer>, id<MTLTexture> target, int width, int height,
+-                const rt::Video &, int scale = 1);
++                const rt::Video &, int scale = 1, bool native_pixels = false);
+ private:
+     struct Impl;
+     std::unique_ptr<Impl> impl_;
+--- a/src/app/native/metal/model2_metal.mm
++++ b/src/app/native/metal/model2_metal.mm
+@@ -2,7 +2,9 @@
+ #include "app/gpu/model2_frame.h"
+ #include "app/gpu/model2_resources.h"
+ #include "app/gpu/shaders_gen.h"
++#include <algorithm>
+ #include <array>
++#include <cmath>
+ #include <cstring>
+ 
+ namespace app::native {
+@@ -57,7 +59,21 @@
+         // source is the existing generated array, never rewritten for Metal.
+         auto vs = [device newLibraryWithSource:@(vertex) options:nil error:&failure];
+         if (!vs) { error = "Metal Model2 vertex library: " + describe(failure); return nil; }
+-        auto fs = [device newLibraryWithSource:@(fragment) options:nil error:&failure];
++        NSString *fragmentSource = @(fragment);
++        if (poly || fragment == k_ps_tiles_back_msl || fragment == k_ps_tiles_front_msl) {
++            // Map drawable fragments back to the renderer's integer sampling grid.
++            // A unit ratio leaves the original path and its raster rules unchanged.
++            NSString *signature = @"float4 gl_FragCoord [[position]])";
++            if ([fragmentSource rangeOfString:signature].location == NSNotFound) {
++                error = "Metal Model2: fragment coordinate signature changed"; return nil;
++            }
++            fragmentSource = [fragmentSource stringByReplacingOccurrencesOfString:signature withString:
++                @"float4 pixelPosition [[position]], constant float2& logicalPerPixel [[buffer(4)]])"];
++            NSString *entry = @"    main0_out out = {};";
++            fragmentSource = [fragmentSource stringByReplacingOccurrencesOfString:entry withString:
++                @"    float4 gl_FragCoord = float4(pixelPosition.xy * logicalPerPixel, pixelPosition.zw);\n    main0_out out = {};"];
++        }
++        auto fs = [device newLibraryWithSource:fragmentSource options:nil error:&failure];
+         if (!fs) { error = "Metal Model2 fragment library: " + describe(failure); return nil; }
+         auto *desc = [MTLRenderPipelineDescriptor new];
+         desc.vertexFunction = [vs newFunctionWithName:@"main0"];
+@@ -111,19 +127,23 @@
+ }
+ 
+ bool MetalModel2::encode(id<MTLCommandBuffer> command, id<MTLTexture> target, int w, int h,
+-                         const rt::Video &video, int scale) {
++                         const rt::Video &video, int scale, bool native_pixels) {
+     auto &s = *impl_;
+     if (!s.polygon || !command || !target || command.device != s.device || target.device != s.device ||
+         !command.retainedReferences || command.status != MTLCommandBufferStatusNotEnqueued ||
+         target.pixelFormat != s.format || target.textureType != MTLTextureType2D || target.sampleCount != 1 ||
+         !(target.usage & MTLTextureUsageRenderTarget) || w <= 0 || h <= 0 || w != video.width() || h != rt::Video::H ||
+-        scale < 1 || scale > 4 || size_t(w) * size_t(scale) > target.width || size_t(h) * size_t(scale) > target.height) {
++        scale < 1 || scale > 4 || (!native_pixels &&
++        (size_t(w) * size_t(scale) > target.width || size_t(h) * size_t(scale) > target.height))) {
+         s.error = "Metal Model2: invalid command, target, frame dimensions or scale"; return false;
+     }
+     const auto &mem = video.gpu_mem();
+     if (!mem.palram || !mem.lumaram || !mem.colorxlat || !mem.tex0 || !mem.tex1) {
+         s.error = "Metal Model2: missing frame palette/texture/luma/translation memory"; return false;
+     }
++    const NSUInteger raster_w = native_pixels ? target.width : NSUInteger(w * scale);
++    const NSUInteger raster_h = native_pixels ? target.height : NSUInteger(h * scale);
++    const float logical_per_pixel[2] = {float(w*scale)/float(raster_w),float(h*scale)/float(raster_h)};
+     s.frame.build(video, w, h, scale);
+     using namespace model2_resources;
+     auto buffer = [&](size_t size) { return [s.device newBufferWithLength:size options:MTLResourceStorageModeShared]; };
+@@ -176,10 +196,11 @@
+     encoder.label = @"Sega Rally Model 2";
+     [encoder setCullMode:MTLCullModeNone];
+     [encoder setDepthClipMode:MTLDepthClipModeClamp];
+-    [encoder setViewport:MTLViewport{0,0,double(w * scale),double(h * scale),0,1}];
++    [encoder setViewport:MTLViewport{0,0,double(raster_w),double(raster_h),0,1}];
++    [encoder setFragmentBytes:logical_per_pixel length:sizeof logical_per_pixel atIndex:4];
+     const float screen[4] = {fw,fh,0,0};
+     [encoder setVertexBytes:screen length:sizeof screen atIndex:0];
+-    const MTLScissorRect full{0,0,NSUInteger(w * scale),NSUInteger(h * scale)};
++    const MTLScissorRect full{0,0,raster_w,raster_h};
+     auto draw_quad = [&](id<MTLRenderPipelineState> pipeline) {
+         [encoder setRenderPipelineState:pipeline]; [encoder setDepthStencilState:s.no_depth];
+         [encoder setScissorRect:full]; [encoder setVertexBuffer:qbuf offset:0 atIndex:1];
+@@ -199,8 +220,12 @@
+         for (const auto &batch : s.frame.batches()) {
+             if (!batch.count) continue;
+             const auto &clip = batch.clip;
+-            [encoder setScissorRect:MTLScissorRect{NSUInteger(clip.x * scale),NSUInteger(clip.y * scale),
+-                NSUInteger(clip.w * scale),NSUInteger(clip.h * scale)}];
++            const auto x0 = NSUInteger(std::floor(double(clip.x)*raster_w/w));
++            const auto y0 = NSUInteger(std::floor(double(clip.y)*raster_h/h));
++            const auto x1 = std::min(raster_w,NSUInteger(std::ceil(double(clip.x+clip.w)*raster_w/w)));
++            const auto y1 = std::min(raster_h,NSUInteger(std::ceil(double(clip.y+clip.h)*raster_h/h)));
++            if (x1<=x0 || y1<=y0) continue;
++            [encoder setScissorRect:MTLScissorRect{x0,y0,x1-x0,y1-y0}];
+             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:batch.first vertexCount:batch.count];
+         }
+     }
 --- /dev/null
 +++ b/src/app/rally_motion/arcade_motion.hpp
 @@ -0,0 +1,185 @@
@@ -531,7 +712,18 @@
 +}
 --- a/src/app/segarally_controls.cpp
 +++ b/src/app/segarally_controls.cpp
-@@ -42,7 +42,15 @@
+@@ -8,6 +8,10 @@
+ #include <locale>
+ #include <sstream>
+ #include <system_error>
++
++#ifdef SEGARALLY_IOS
++extern bool RallyBackboneSelect(const char *sdlName);
++#endif
+ 
+ namespace app::segarally {
+ namespace {
+@@ -42,7 +46,15 @@
      std::array<float,action_count> values{};
      for(size_t i=0;i<action_count;++i) {
          const auto &b=s.bindings[i];
@@ -548,7 +740,18 @@
      }
      return values;
  }
-@@ -252,13 +260,30 @@
+@@ -226,6 +238,10 @@
+     if(next.connected) {
+         for(size_t i=0;i<next.buttons.size();++i) next.buttons[i]=SDL_GetGamepadButton(pad_,SDL_GamepadButton(i));
+         for(size_t i=0;i<next.axes.size();++i) next.axes[i]=SDL_GetGamepadAxis(pad_,SDL_GamepadAxis(i));
++#ifdef SEGARALLY_IOS
++        next.buttons[SDL_GAMEPAD_BUTTON_BACK] = next.buttons[SDL_GAMEPAD_BUTTON_BACK] ||
++            RallyBackboneSelect(SDL_GetGamepadName(pad_));
++#endif
+     }
+     raw_=next;
+     if(new_pad_) {Snapshot pad_only=raw_;pad_only.keys={};mapper.suppress(pad_only);new_pad_=false;}
+@@ -252,13 +268,30 @@
  bool Controls::take_menu_request() {const bool result=menu_request_;menu_request_=false;return result;}
  void Controls::begin_binding(Action a,Source source) {
      if(!action_valid(a)) return;
@@ -593,21 +796,29 @@
      Action binding_action() const {return capture_action_;}
 --- a/src/app/segarally_display.cpp
 +++ b/src/app/segarally_display.cpp
-@@ -345,6 +345,13 @@
+@@ -345,7 +345,21 @@
          if (ImGui::RadioButton("Smooth",settings.linear_filter)) settings.linear_filter=true;
          ImGui::SameLine();if (ImGui::RadioButton("Sharp",!settings.linear_filter)) settings.linear_filter=false;
          ImGui::SetItemTooltip("Choose smooth or sharp scaling when CRT effects are off.");
 +#ifdef SEGARALLY_IOS
-+        const char *const resolutions[]{"Arcade (496 x 384)", "2x (992 x 768)", "3x (1488 x 1152)",
-+                                      "4x (1984 x 1536)", "Auto (device size)"};
-+        int resolution = settings.render_scale ? settings.render_scale - 1 : 4;
-+        if (ImGui::Combo("Rendering resolution",&resolution,resolutions,5))
-+            settings.render_scale = resolution == 4 ? 0 : resolution + 1;
++        const char *const resolutions[]{"Arcade (1x)", "2x", "3x",
++                                      "4x", "Auto (integer scale)", "Native iPhone pixels"};
++        int resolution = settings.render_scale == 5 ? 5 : (settings.render_scale ? settings.render_scale - 1 : 4);
++        if (ImGui::Combo("Rendering resolution",&resolution,resolutions,6))
++            settings.render_scale = resolution >= 4 ? (resolution == 5 ? 5 : 0) : resolution + 1;
++        ImGui::Checkbox("Fill screen (wider 3D view)",&settings.widescreen);
++#endif
++#ifdef SEGARALLY_IOS
++        ImGui::BeginDisabled(settings.widescreen || settings.render_scale==5);
 +#endif
          ImGui::Checkbox("Integer scale",&settings.integer_scale);
++#ifdef SEGARALLY_IOS
++        ImGui::EndDisabled();
++#endif
          ImGui::SetItemTooltip("Use whole-number scaling to keep pixels evenly sized.");
          ImGui::Checkbox("Accurate textures",&settings.accurate_textures);
-@@ -395,7 +402,10 @@
+         ImGui::SetItemTooltip("Improves texture detail and edges. May reduce performance.");
+@@ -395,7 +409,10 @@
                          if (s.touch_interface?ImGui::Button("Clear##key",ImVec2(-1,0)):ImGui::SmallButton("Clear##key"))
                              controls.clear_binding(action,segarally::Source::Keyboard);
                          ImGui::PopID();ImGui::TableNextColumn();ImGui::PushID("Controller");ImGui::TextUnformatted("Controller");
@@ -619,7 +830,7 @@
                          const bool can_bind_pad=options.gamepad_enabled && controls.connected();
                          ImGui::BeginDisabled(!can_bind_pad);
                          if (ImGui::Button(padname.c_str(),ImVec2(-1,0))) {
-@@ -404,6 +414,13 @@
+@@ -404,6 +421,13 @@
                          if (!can_bind_pad && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                              ImGui::SetTooltip("Connect and enable a controller before assigning a binding.");
                          ImGui::EndDisabled();
@@ -635,12 +846,13 @@
                          ImGui::PopID();
 --- a/src/app/segarally_display.h
 +++ b/src/app/segarally_display.h
-@@ -16,6 +16,9 @@
+@@ -16,6 +16,10 @@
      CrtSettings crt{};
      bool linear_filter = true; // Preserve the existing linear presentation.
      bool integer_scale = false;
 +#ifdef SEGARALLY_IOS
-+    int render_scale = 1; // Zero selects the drawable-sized integer render target.
++    int render_scale = 5; // 0: automatic integer scale; 5: native drawable pixels.
++    bool widescreen = true;
 +#endif
      bool accurate_textures = false;
  };
@@ -652,7 +864,7 @@
  
  inline bool equal(const DisplaySettings &a, const DisplaySettings &b) {
 +#ifdef SEGARALLY_IOS
-+    if(a.render_scale!=b.render_scale)return false;
++    if(a.render_scale!=b.render_scale || a.widescreen!=b.widescreen)return false;
 +#endif
      return a.crt.enabled == b.crt.enabled && a.crt.scanlines == b.crt.scanlines &&
          a.crt.mask == b.crt.mask && a.crt.glow == b.crt.glow &&
@@ -662,12 +874,12 @@
  }
  inline bool valid(const DisplaySettings &s) {
 +#ifdef SEGARALLY_IOS
-+    if(s.render_scale<0 || s.render_scale>4)return false;
++    if(s.render_scale<0 || s.render_scale>5)return false;
 +#endif
      const std::array<float,5> v{s.crt.scanlines,s.crt.mask,s.crt.glow,s.crt.curvature,s.crt.chromatic};
      const std::array<float,5> max{1,1,.5f,.15f,1};
      for (size_t i=0;i<v.size();++i) if (!std::isfinite(v[i]) || v[i]<0 || v[i]>max[i]) return false;
-@@ -87,12 +93,23 @@
+@@ -87,12 +93,28 @@
              switch(i) {case 1:next.crt.scanlines=v;break;case 2:next.crt.mask=v;break;case 3:next.crt.glow=v;break;case 4:next.crt.curvature=v;break;case 5:next.crt.chromatic=v;break;default:break;}
          }
      }
@@ -675,8 +887,13 @@
 +    if (in >> token) {
 +        std::string scale;
 +        if (token!="render_scale" || !(in>>scale) || scale.size()!=1 ||
-+            scale[0]<'0' || scale[0]>'4') return false;
++            scale[0]<'0' || scale[0]>'5') return false;
 +        next.render_scale=scale[0]-'0';
++        if(in>>token) {
++            std::string wide;
++            if(token!="widescreen" || !(in>>wide) || (wide!="0" && wide!="1")) return false;
++            next.widescreen=wide=="1";
++        }
 +    }
 +#endif
      if ((in>>token) || !valid(next)) return false;
@@ -686,26 +903,27 @@
      std::ostringstream out;out.imbue(std::locale::classic());out<<std::setprecision(std::numeric_limits<float>::max_digits10);
      out<<"segarally-display-v1\nenabled "<<s.crt.enabled<<"\nscanlines "<<s.crt.scanlines<<"\nmask "<<s.crt.mask<<"\nglow "<<s.crt.glow<<"\ncurvature "<<s.crt.curvature<<"\nchromatic "<<s.crt.chromatic<<"\nlinear_filter "<<s.linear_filter<<"\ninteger_scale "<<s.integer_scale<<"\naccurate_textures "<<s.accurate_textures<<'\n';
 +#ifdef SEGARALLY_IOS
-+    out<<"render_scale "<<s.render_scale<<'\n';
++    out<<"render_scale "<<s.render_scale<<"\nwidescreen "<<s.widescreen<<'\n';
 +#endif
      return out.str();
  }
  inline bool load(const std::filesystem::path &path, DisplaySettings &settings, std::string &error) {
 --- a/src/app/segarally_main.cpp
 +++ b/src/app/segarally_main.cpp
-@@ -24,6 +24,11 @@
+@@ -24,6 +24,12 @@
  #endif
  #include <SDL3/SDL.h>
  #include <SDL3/SDL_main.h>
 +#if defined(SEGARALLY_IOS) && defined(SEGARALLY_NATIVE_METAL)
 +#include "app/rally_motion/arcade_motion.hpp"
++#include "runtime/model2a_clock.h"
 +#include "runtime/video.h"
 +#define SEGARALLY_IOS_MOTION 1
 +#endif
  #include <algorithm>
  #include <array>
  #include <cstdio>
-@@ -422,6 +427,16 @@
+@@ -422,6 +428,16 @@
              // must not be mistaken for a machine, renderer or pacing stall.
              max_diagnostic_log=SDL_GetTicksNS()-now;
          };
@@ -717,12 +935,12 @@
 +        Uint64 source_end = 0;
 +        Uint64 previous_board_time = 0;
 +        constexpr Uint64 output_period = 1'000'000'000 / 120;
-+        constexpr Uint64 arcade_period = 17'384'562;
++        constexpr Uint64 arcade_period = rt::Model2AScreen::FRAME_NS;
 +#endif
          while(!quit) {
              const Uint64 input_start=audio_diagnostics?SDL_GetTicksNS():0;
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -437,7 +452,11 @@
+@@ -437,7 +453,11 @@
                  // held pedal or the Settings-opening finger into ImGui's mouse.
                  const bool blocked_pointer=touch.blocked_contacts();
                  if(event.type==SDL_EVENT_FINGER_DOWN) {
@@ -735,7 +953,7 @@
                          touch.visible=true;
                          touch_consumed=touch.down(event.tfinger.touchID,event.tfinger.fingerID,
                              event.tfinger.x*touch_width,event.tfinger.y*touch_height,
-@@ -471,9 +490,20 @@
+@@ -471,9 +491,20 @@
                  if(event.type==SDL_EVENT_WINDOW_RESIZED || event.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event.type==SDL_EVENT_WINDOW_SAFE_AREA_CHANGED) touch_layout();
              }
              controls.poll();
@@ -757,7 +975,7 @@
              if(display_paused!=display.open()) {
                  display_paused=display.open();touch.clear();audio.clear();producer_at=0;controls.suppress_held();
                  if(!display_paused) {
-@@ -512,7 +542,25 @@
+@@ -512,7 +543,39 @@
              } else {controls.sample(touch_actions,false);touch.clear();}
              if(audio_diagnostics) max_input=std::max(max_input,SDL_GetTicksNS()-input_start);
              bool new_frame=false;
@@ -781,10 +999,24 @@
 +            constexpr bool hold_source = false;
 +#endif
 +            if(!stopped && !quit && !display_paused && !hold_source) {
++#ifdef SEGARALLY_IOS_MOTION
++                if (native_metal && motion_geo && !reference) {
++                    int pixel_width=0,pixel_height=0;
++                    SDL_GetWindowSizeInPixels(window,&pixel_width,&pixel_height);
++                    const int margin = display_settings.widescreen && pixel_width>0 && pixel_height>0
++                        ? std::clamp(int(std::lround(double(rt::Video::H)*pixel_width/pixel_height-rt::Video::W))/2,0,512) : 0;
++                    if (machine->video().wide_margin()!=margin) {
++                        machine->video().set_wide_margin(margin);
++                        motion_geo->set_wide_margin(margin);
++                        motion.clear();
++                        previous_board_time=0;
++                    }
++                }
++#endif
                  const uint64_t completed=machine->stats().instructions;
                  if(instruction_limit && completed>=instruction_limit) {
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -539,7 +587,21 @@
+@@ -539,7 +602,21 @@
                         a.reference_cycles!=b.reference_cycles || a.frames_rendered!=b.frames_rendered)
                          throw std::runtime_error("Native software/GPU machines diverged before presentation");
                  }
@@ -807,7 +1039,7 @@
                  else if(outcome.reason!=Machine::Reason::Budget) {
                      stopped=true;result=3;audio.clear();
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -571,7 +633,13 @@
+@@ -571,7 +648,13 @@
                          if(producer_at) max_producer_gap=std::max(max_producer_gap,now-producer_at);
                          producer_at=now;
                      }
@@ -821,7 +1053,7 @@
                      if(audio_diagnostics) max_audio_push=std::max(max_audio_push,SDL_GetTicksNS()-push_start);
                  }
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -596,7 +664,14 @@
+@@ -596,7 +679,14 @@
  #endif
              }
              if(quit && !new_frame) break;
@@ -837,7 +1069,7 @@
              const Uint64 presentation_start=audio_diagnostics?SDL_GetTicksNS():0;
              if(show_display_controls && new_frame) {display.set_open(true);show_display_controls=false;}
              display.set_touch_interface(touch.visible);
-@@ -606,8 +681,28 @@
+@@ -606,8 +696,28 @@
  #ifdef SEGARALLY_NATIVE_METAL
              if(native_metal) {
                  if(new_frame) ++displayed;
@@ -868,7 +1100,7 @@
              } else
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
-@@ -683,7 +778,11 @@
+@@ -683,7 +793,11 @@
                  if(!stopped)terminal_kind=(frame_limit&&displayed>=frame_limit)?record::TerminalKind::FrameLimit:record::TerminalKind::InstructionLimit;
  #endif
              }
@@ -891,7 +1123,7 @@
  #include <cstdio>
  #include <fstream>
  #include <memory>
-@@ -52,7 +53,10 @@
+@@ -52,19 +53,54 @@
  std::filesystem::path prepare_player_data(const std::filesystem::path &bundled,
      const std::filesystem::path &saves,const std::filesystem::path &rom,bool interactive) {
      namespace fs=std::filesystem;
@@ -903,13 +1135,31 @@
      const fs::path root=saves/"imported-game",pointer=root/"current.txt";
      if(fs::is_symlink(root) || fs::is_symlink(pointer))throw std::runtime_error("The game import folder must not be a symbolic link.");
      fs::create_directories(root);
-@@ -65,6 +69,31 @@
-         }
-     }
-     fs::path selected_rom=rom;
+-    if(rom.empty() && fs::is_regular_file(pointer) && fs::file_size(pointer)<=128) {
+-        std::ifstream file(pointer);
+-        std::string name;std::getline(file,name);
+-        if(cache_name(name)) {
+-            try {return validate_cached_assets(root/name).directory;}
+-            catch(const std::exception &error) {fprintf(stderr,"Saved game import: %s\n",error.what());}
++    const auto cached_import = [&]() -> fs::path {
++        if(rom.empty() && fs::is_regular_file(pointer) && fs::file_size(pointer)<=128) {
++            std::ifstream file(pointer);
++            std::string name;std::getline(file,name);
++            if(cache_name(name)) {
++                try {return validate_cached_assets(root/name).directory;}
++                catch(const std::exception &error) {fprintf(stderr,"Saved game import: %s\n",error.what());}
++            }
++        }
++        return {};
++    };
++#ifndef SEGARALLY_IOS
++    if(const auto cached=cached_import(); !cached.empty()) return cached;
++#endif
++    fs::path selected_rom=rom;
 +#ifdef SEGARALLY_IOS
 +    bool from_downloads = false;
 +    if(selected_rom.empty()) {
++        if(const auto cached=cached_import(); !cached.empty()) return cached;
 +        if(const char *directory = std::getenv("SEGARALLY_DOWNLOADS_DIR")) {
 +            const fs::path downloads = fs::u8path(directory);
 +            if (!fs::is_symlink(fs::symlink_status(downloads))) {
@@ -929,13 +1179,14 @@
 +            if(interactive) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,"Sega Rally Native",
 +                "Place your complete Revision B ZIP in Files > Sega Rally Native > Downloads, then reopen the app.",nullptr);
 +            return {};
-+        }
-+    }
+         }
+     }
+-    fs::path selected_rom=rom;
 +#endif
      if(selected_rom.empty()) {
          if(!interactive)throw std::runtime_error("No imported game data. Use --rom FILE.zip or open the app to select your Sega Rally ZIP.");
          SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,"Sega Rally — choose your game",
-@@ -89,6 +118,12 @@
+@@ -89,6 +125,12 @@
              fprintf(stderr,"ROM import complete: verified_files=%u images=%zu\n",result.verified_files,result.images.size());
              return result.directory;
          }catch(const std::exception &error) {
