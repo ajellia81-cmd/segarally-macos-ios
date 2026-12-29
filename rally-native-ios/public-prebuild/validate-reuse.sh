@@ -6,11 +6,16 @@ scratch="$(mktemp -d "${RUNNER_TEMP:-/tmp}/rally-reuse.XXXXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
 start=$SECONDS
 archive="$1/sdl-iphoneos.tar.gz"
-bash "$here/build-sdl.sh" "$archive" 2>&1 | tee "$scratch/sdl.log"
-printf 'SDL prebuild: %ss, archive_bytes=%s\n' "$((SECONDS-start))" "$(wc -c < "$archive" | tr -d ' ')"
-for backend in 'Video drivers:.*uikit' 'Render drivers:.*metal' 'Audio drivers:.*coreaudio' 'Joystick drivers:.*hidapi.*mfi'; do
-    grep -E "$backend" "$scratch/sdl.log" >/dev/null
-done
+if [[ ! -f "$archive" ]]; then
+    bash "$here/build-sdl.sh" "$archive" 2>&1 | tee "$scratch/sdl.log"
+    printf 'SDL prebuild: %ss, archive_bytes=%s\n' "$((SECONDS-start))" "$(wc -c < "$archive" | tr -d ' ')"
+    for backend in 'Video drivers:.*uikit' 'Render drivers:.*metal' 'Audio drivers:.*coreaudio' 'Joystick drivers:.*hidapi.*mfi'; do
+        grep -E "$backend" "$scratch/sdl.log" >/dev/null
+    done
+else
+    printf 'SDL cache hit: archive_bytes=%s\n' "$(wc -c < "$archive" | tr -d ' ')"
+fi
+shasum -a 256 "$archive"
 mkdir "$scratch/dependency"
 tar -xzf "$archive" -C "$scratch/dependency"
 export SEGARALLY_PREBUILT_SDL
