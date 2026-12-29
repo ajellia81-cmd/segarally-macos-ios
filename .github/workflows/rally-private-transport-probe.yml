@@ -1,0 +1,31 @@
+name: Sega Rally Native synthetic private draft probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rally-private-transport-probe
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: >-
+      ${{ github.repository == 'ajellia81-cmd/segarally-macos-ios' &&
+           !github.event.repository.private && github.ref == 'refs/heads/main' &&
+           github.actor == 'ajellia81-cmd' && github.triggering_actor == 'ajellia81-cmd' &&
+           github.run_attempt == 1 }}
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    environment: rally-private-transport-probe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check private draft transport with synthetic bytes
+        env:
+          RALLY_PRIVATE_DELIVERY_TOKEN: ${{ secrets.RALLY_PRIVATE_DELIVERY_TOKEN }}
+        run: |
+          if [ -z "$RALLY_PRIVATE_DELIVERY_TOKEN" ]; then
+            echo 'Dedicated routing credential is missing.'
+            exit 1
+          fi
+          python3 -B rally-native-ios/public-route/probe_private_release.py
