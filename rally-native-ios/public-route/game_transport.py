@@ -15,7 +15,7 @@ from probe_private_release import BASE, REPO, request
 INPUT_NAME = "srallycb-build.zip"
 INPUT_SIZE = 17066526
 INPUT_DRAFT_ID = "503185276"
-INPUT_CANONICAL_TAG = "untagged-d46b29f41f30479fa49a"
+INPUT_CANONICAL_TAG = "untagged-d9cfcc0fe6b178c94352"
 INPUT_SHA = "9e51918d6edf053b517e07e37cb88e2cfe589c32a826f56eb9ebb0a5e25d7ec0"
 IPA_NAME = "SegaRallyNative-unsigned.ipa"
 MAX_IPA = 128 * 1024**2
