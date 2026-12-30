@@ -1,0 +1,79 @@
+#include "app/rally_motion/phone_feedback.hpp"
+#include "app/rally_motion/player_contact.hpp"
+
+#include <array>
+#include <cassert>
+#include <limits>
+#include <map>
+#include <vector>
+
+int main() {
+    using namespace app::rally;
+    std::array<uint32_t, 32> registers{};
+    registers[31] = 0x220000;
+    registers[16] = std::bit_cast<uint32_t>(0.04f);
+    registers[26] = 0x500000;
+    registers[27] = std::bit_cast<uint32_t>(0.08f);
+    std::map<uint32_t, uint32_t> ram{
+        {0x2020a8, 7}, {0x2201f0, 0x500000}, {0x50008c, 0x213b40}
+    };
+    std::vector<PlayerContact> events;
+    auto sample = [&](uint32_t pc) {
+        observe_player_contact(pc, registers.data(), [&](uint32_t address) {
+            const auto it = ram.find(address);
+            return it == ram.end() ? 0u : it->second;
+        }, [](void *context, PlayerContact contact) {
+            static_cast<std::vector<PlayerContact> *>(context)->push_back(contact);
+        }, &events);
+    };
+
+    sample(0x5d421c);
+    sample(0x350d0);
+    assert(events.size() == 2);
+    assert(events[0].kind == PlayerContact::Kind::Wall && events[0].milliseconds == 80);
+    assert(events[1].kind == PlayerContact::Kind::Car && events[1].milliseconds == 110);
+    sample(0x2e478); // NPC road contact solver
+    sample(0x350cc); // qualified impulse branch has not been taken
+    ram[0x2020a8] = 5;
+    sample(0x3521c);
+    ram[0x2020a8] = 9;
+    sample(0x350d0);
+    ram[0x2020a8] = 7;
+    ram[0x50008c] = 0x213b98;
+    sample(0x5d40d0);
+    sample(0x3521c);
+    ram[0x50008c] = 0x213b40;
+    registers[16] = 0;
+    registers[27] = std::bit_cast<uint32_t>(std::numeric_limits<float>::quiet_NaN());
+    sample(0x3521c);
+    sample(0x5d40d0);
+    assert(events.size() == 2);
+
+    ContactOnset onset;
+    assert(onset.new_impact(PlayerContact::Kind::Wall, 0, 0.02f) > 0);
+    assert(onset.new_impact(PlayerContact::Kind::Wall, 0, 0.02f) == 0);
+    assert(onset.new_impact(PlayerContact::Kind::Wall, 1, 0.03f) == 0);
+    assert(onset.new_impact(PlayerContact::Kind::Car, 2, 0.03f) > 0);
+    assert(onset.new_impact(PlayerContact::Kind::Wall, 4, 0.04f) > 0);
+
+    PhoneFeedback feedback;
+    feedback.drive(0, 0x7f);
+    assert(feedback.take(0).milliseconds == 0);
+    feedback.drive(1, 0x90);
+    auto road = feedback.take(1);
+    assert(road.milliseconds == 80 && road.strength == .25f + .75f * 16.f / 31.f);
+    feedback.drive(10'000'000, 0x91);
+    assert(feedback.take(10'000'000).milliseconds == 0);
+    feedback.drive(90'000'000, 0x91);
+    assert(feedback.take(90'000'000).milliseconds == 0);
+    feedback.drive(91'000'000, 0xdf);
+    feedback.impact(92'000'000, 0.8f, 110);
+    auto collision = feedback.take(92'000'000);
+    assert(collision.milliseconds == 110 && collision.strength == 0.8f);
+    feedback.drive(180'000'000, 0x9f);
+    assert(feedback.take(180'000'000).milliseconds == 0);
+    feedback.drive(260'000'000, 0xff);
+    feedback.drive(261'000'000, 0x9f);
+    road = feedback.take(261'000'000);
+    assert(road.milliseconds == 80 && road.strength == 1.f);
+}

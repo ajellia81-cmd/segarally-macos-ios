@@ -23,7 +23,7 @@ start=$SECONDS
 cmake -S platform/segarally -B "$scratch/source/build/iphoneos-fixture" -G Xcode \
     -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
     -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_OSX_ARCHITECTURES=arm64 \
-    -DSEGARALLY_FRONTEND_COMPILE_ONLY=ON -DSEGARALLY_NATIVE_METAL=ON \
+    -DSEGARALLY_FRONTEND_COMPILE_ONLY=ON -DSEGARALLY_INSTRUCTION_BOUNDARY_HOOK=ON -DSEGARALLY_NATIVE_METAL=ON \
     -DSEGARALLY_SOUND=ON -DSEGARALLY_INPUT_RECORDING=OFF -DSEGARALLY_IOS_SIGNING=OFF \
     -DSEGARALLY_IOS_BUNDLE_ID=com.segarally.native.ios
 printf 'Fixture configure: %ss\n' "$((SECONDS-start))"
@@ -75,5 +75,7 @@ END_PARSER_FIXTURE
         xcrun clang++ -std=c++20 -O2 -DSEGARALLY_IOS=1 -Isrc             -Iextern/sdl3/include "$item" -o "$scratch/resolution-test"
         "$scratch/resolution-test"
     done
-    echo 'Synthetic geometry, cadence, and resolution regressions passed.'
+    xcrun clang++ -std=c++20 -O2 -Isrc "$here/public-prebuild/tests/phone_feedback.cpp" -o "$scratch/phone-feedback"
+    "$scratch/phone-feedback"
+    echo 'Synthetic geometry, cadence, resolution, and haptics regressions passed.'
 fi
