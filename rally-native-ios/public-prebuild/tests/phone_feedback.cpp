@@ -61,7 +61,7 @@ int main() {
     assert(feedback.take(0).milliseconds == 0);
     feedback.drive(1, 0x90);
     auto road = feedback.take(1);
-    assert(road.milliseconds == 80 && road.strength == .25f + .75f * 16.f / 31.f);
+    assert(!road.collision && road.milliseconds == 80 && road.strength == .25f + .75f * 16.f / 31.f);
     feedback.drive(10'000'000, 0x91);
     assert(feedback.take(10'000'000).milliseconds == 0);
     feedback.drive(90'000'000, 0x91);
@@ -69,11 +69,16 @@ int main() {
     feedback.drive(91'000'000, 0xdf);
     feedback.impact(92'000'000, 0.8f, 110);
     auto collision = feedback.take(92'000'000);
-    assert(collision.milliseconds == 110 && collision.strength == 0.8f);
+    assert(collision.collision && collision.milliseconds == 110 && collision.strength == 0.8f);
     feedback.drive(180'000'000, 0x9f);
     assert(feedback.take(180'000'000).milliseconds == 0);
     feedback.drive(260'000'000, 0xff);
     feedback.drive(261'000'000, 0x9f);
     road = feedback.take(261'000'000);
-    assert(road.milliseconds == 80 && road.strength == 1.f);
+    assert(!road.collision && road.milliseconds == 80 && road.strength == 1.f);
+    // A wall impact has the same duration as road torque; event type must
+    // survive the selection of the winning pulse.
+    feedback.impact(262'000'000, 0.9f, 80);
+    const auto wall = feedback.take(262'000'000);
+    assert(wall.collision && wall.milliseconds == 80 && wall.strength == 0.9f);
 }
