@@ -119,7 +119,7 @@
 +
 +// Reuse Port0r's checked continuous-pattern playback and prewarm without
 +// vibrating. The native Rally drive-command source is a separate layer.
-+void RallyPhoneFeedback(float strength)
++void RallyPhoneFeedback(float strength, unsigned milliseconds)
 +{
 +    void (^play)(void) = ^{
 +        static CHHapticEngine *engine;
@@ -149,7 +149,7 @@
 +                auto *intensity = [[CHHapticEventParameter alloc]
 +                    initWithParameterID:CHHapticEventParameterIDHapticIntensity value:strength];
 +                auto *pulse = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
-+                    parameters:@[intensity] relativeTime:0 duration:0.08];
++                    parameters:@[intensity] relativeTime:0 duration:double(milliseconds) / 1000.0];
 +                auto *pattern = [[CHHapticPattern alloc] initWithEvents:@[pulse] parameters:@[] error:nullptr];
 +                id<CHHapticPatternPlayer> next = pattern ? [engine createPlayerWithPattern:pattern error:nullptr] : nil;
 +                if (next) {
@@ -191,11 +191,23 @@
  
  static int app_main(int argc, char **argv)
  {
-@@ -27,6 +101,12 @@
+@@ -27,6 +101,24 @@
              return 1;
          }
          [work setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
-+        NSURL *documents = [files URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
++        NSURL *documents = [files URLForDirectory:NSDocumentDirectory inDomain:NSUserDomainMask
++                                appropriateForURL:nil create:YES error:nil];
++        NSURL *launchLog = [documents URLByAppendingPathComponent:@"launch.log"];
++        // Redirect only after opening successfully. freopen can close the
++        // previous stream on failure, losing the system diagnostics too.
++        if (launchLog) {
++            if (FILE *log = fopen(launchLog.fileSystemRepresentation, "w")) {
++                fflush(stderr);
++                if (dup2(fileno(log), fileno(stderr)) >= 0)
++                    setvbuf(stderr, nullptr, _IONBF, 0);
++                fclose(log);
++            }
++        }
 +        NSURL *fpsFile = [documents URLByAppendingPathComponent:@"segarally-fps.csv"];
 +        if (fpsFile) setenv("SEGARALLY_FPS_LOG",fpsFile.path.fileSystemRepresentation,1);
 +        NSURL *downloads = [documents URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
@@ -204,7 +216,7 @@
          NSString *assets = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"assets"];
          setenv("SEGARALLY_DATA_DIR", assets.fileSystemRepresentation, 1);
          setenv("SEGARALLY_SAVE_DIR", work.path.fileSystemRepresentation, 1);
-@@ -57,19 +137,12 @@
+@@ -57,19 +149,12 @@
  
  int main(int argc, char **argv)
  {
@@ -1010,6 +1022,132 @@
 +    return m;
 +}
 +}
+--- /dev/null
++++ b/src/app/rally_motion/phone_feedback.hpp
+@@ -0,0 +1,58 @@
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <utility>
++
++namespace app::rally {
++
++struct FeedbackPulse {
++    float strength = 0;
++    unsigned milliseconds = 0;
++};
++
++class PhoneFeedback {
++public:
++    void drive(uint64_t now, uint8_t command) {
++        // Sega Rally EPR-17891 torque encodings. Maintenance and effects
++        // unrelated to the analog motor direction do not generate road pulses.
++        int torque;
++        if ((command & 0xe0) == 0x80) torque = command & 31;
++        else if ((command & 0xe0) == 0xc0) torque = -int(command & 31);
++        else if (command == 0x00 || command == 0xff) torque = 0;
++        else return;
++
++        const bool onset = torque && torque != last_torque_;
++        last_torque_ = torque;
++        if (onset && (!road_sent_ || now - last_road_ >= 80'000'000)) {
++            road_sent_ = true;
++            last_road_ = now;
++            road_.strength = std::max(road_.strength, .25f + .75f * float(std::abs(torque)) / 31.f);
++            road_.milliseconds = 80;
++        }
++    }
++
++    // Called with a new player-contact event. Road torque and impact have
++    // separate pacing, and a road pulse cannot interrupt a playing impact.
++    void impact(uint64_t now, float strength, unsigned milliseconds) {
++        if (!milliseconds || !(strength > 0) || !std::isfinite(strength)) return;
++        if (!impact_.milliseconds || strength > impact_.strength)
++            impact_ = {std::min(strength, 1.f), milliseconds};
++        impact_until_ = now + uint64_t(impact_.milliseconds) * 1'000'000;
++    }
++
++    FeedbackPulse take(uint64_t now) {
++        auto road = std::exchange(road_, {});
++        if (impact_.milliseconds) return std::exchange(impact_, {});
++        return now >= impact_until_ ? road : FeedbackPulse{};
++    }
++
++private:
++    int last_torque_ = 0;
++    uint64_t last_road_ = 0, impact_until_ = 0;
++    bool road_sent_ = false;
++    FeedbackPulse road_, impact_;
++};
++
++} // namespace app::rally
+--- /dev/null
++++ b/src/app/rally_motion/player_contact.hpp
+@@ -0,0 +1,62 @@
++#pragma once
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstdint>
++
++namespace app::rally {
++
++struct PlayerContact {
++    enum class Kind { Wall, Car };
++    Kind kind;
++    float strength;
++    unsigned milliseconds;
++};
++
++// These program counters and the player pose slot belong to the verified
++// Sega Rally Revision B layout. The runtime reads the outputs of the guest's
++// collision responses without writing its program, telemetry or timer.
++template <typename Peek>
++void observe_player_contact(uint32_t pc, const uint32_t *registers, Peek peek,
++                            void (*report)(void *, PlayerContact), void *context) {
++    constexpr uint32_t relocated = 0x59f000;
++    constexpr uint32_t wall_return = 0x3521c; // geo_view_scene_prep returned in g0
++    constexpr uint32_t car_response = 0x350d0; // first instruction applying queued XYZ impulse
++    if (pc >= relocated) pc -= relocated;
++    if (pc != wall_return && pc != car_response) return;
++    const auto phase = peek(0x2020a8); // 6/7: racing, between GO and finish/time-up
++    if (phase != 6 && phase != 7) return;
++
++    const auto node = pc == car_response ? registers[26] : peek(registers[31] + 0x1f0);
++    if (!node || peek(node + 0x8c) != 0x213b40) return;
++
++    if (pc == wall_return) {
++        const auto penetration = std::bit_cast<float>(registers[16]);
++        if (std::isfinite(penetration) && penetration > 0)
++            report(context, {PlayerContact::Kind::Wall, penetration, 80});
++    } else {
++        const auto impulse = std::bit_cast<float>(registers[27]);
++        if (std::isfinite(impulse) && impulse > 0)
++            report(context, {PlayerContact::Kind::Car, impulse, 110});
++    }
++}
++
++class ContactOnset {
++public:
++    float new_impact(PlayerContact::Kind kind, uint64_t frame, float magnitude) {
++        // A multi-frame scrape should pulse once. Re-arm after two clear
++        // native frames independently for walls and other cars.
++        auto &last = kind == PlayerContact::Kind::Wall ? wall_ : car_;
++        const bool onset = !last.seen || frame - last.frame > 2;
++        last = {frame, true};
++        if (!onset) return 0;
++        const float scale = kind == PlayerContact::Kind::Wall ? 10.f : 5.f;
++        return std::clamp(0.45f + magnitude * scale, 0.45f, 1.f);
++    }
++private:
++    struct LastContact { uint64_t frame = 0; bool seen = false; };
++    LastContact wall_, car_;
++};
++
++} // namespace app::rally
 --- a/src/app/segarally_controls.cpp
 +++ b/src/app/segarally_controls.cpp
 @@ -8,6 +8,10 @@
@@ -1218,16 +1356,18 @@
  inline bool load(const std::filesystem::path &path, DisplaySettings &settings, std::string &error) {
 --- a/src/app/segarally_main.cpp
 +++ b/src/app/segarally_main.cpp
-@@ -1,5 +1,8 @@
+@@ -1,5 +1,10 @@
  // Shared Model2A host with SDL GPU and optional direct Metal/Vulkan presentation.
  #include "runtime/model2a_machine.h"
 +#ifdef SEGARALLY_IOS
-+extern void RallyPhoneFeedback(float strength);
++#include "app/rally_motion/phone_feedback.hpp"
++#include "app/rally_motion/player_contact.hpp"
++extern void RallyPhoneFeedback(float strength, unsigned milliseconds = 0);
 +#endif
  #include "app/gpu/gpu_renderer.h"
  #include "app/gpu/crt_renderer.h"
  #include "app/gpu_device.h"
-@@ -24,6 +27,12 @@
+@@ -24,6 +29,12 @@
  #endif
  #include <SDL3/SDL.h>
  #include <SDL3/SDL_main.h>
@@ -1240,7 +1380,7 @@
  #include <algorithm>
  #include <array>
  #include <cstdio>
-@@ -105,6 +114,9 @@
+@@ -105,6 +116,9 @@
      bool touch_visible=false,unthrottled=false,hidden=false,fullscreen=false,sound=false;
      bool crt_requested=false,original_display=false,accurate_textures=false,show_display_controls=false;
      bool instruction_boundary_hook=false,audio_diagnostics=false;
@@ -1250,7 +1390,7 @@
  #ifdef SEGARALLY_NATIVE_METAL
      bool native_metal_requested=true;
  #else
-@@ -155,6 +167,9 @@
+@@ -155,6 +169,9 @@
          else if(arg=="--sound") sound=true;
          else if(arg=="--no-sound") sound_disabled=true;
          else if(arg=="--audio-diagnostics") audio_diagnostics=true;
@@ -1260,7 +1400,7 @@
          else if(arg=="--instruction-boundary-hook") instruction_boundary_hook=true;
          else if(arg=="--audio-capture") audio_path=value();
          else if(arg=="--audio-output-capture") audio_output_path=value();
-@@ -249,7 +264,9 @@
+@@ -249,7 +266,9 @@
  #endif
      // Fresh player preferences start with Arcade CRT. Loading a saved choice
      // below takes precedence; --original-display remains the explicit bypass.
@@ -1270,7 +1410,7 @@
      app::segarally::Controls controls;
      bool crt_ready=false;
      rally::AudioOutput audio;
-@@ -281,6 +298,12 @@
+@@ -281,6 +300,12 @@
  #endif
          if(!reference_path.empty()) {Machine::Options ref_options;ref_options.sound=sound;reference=std::make_unique<Machine>(images,ref_options);}
          machine=std::make_unique<Machine>(std::move(images),options);
@@ -1283,7 +1423,7 @@
  #ifdef M2_INSTRUCTION_BOUNDARY_HOOK
          fprintf(stderr,"Exact instruction boundary hook=%d (reference comparison uses outer loop)\n",int(instruction_boundary_hook));
  #endif
-@@ -422,6 +445,41 @@
+@@ -422,6 +447,39 @@
              // must not be mistaken for a machine, renderer or pacing stall.
              max_diagnostic_log=SDL_GetTicksNS()-now;
          };
@@ -1298,28 +1438,26 @@
 +        constexpr Uint64 arcade_period = rt::Model2AScreen::FRAME_NS;
 +#endif
 +#ifdef SEGARALLY_IOS
-+        // Rally's EPR-17891 uses 0x80..0x9f and 0xc0..0xdf for wheel torque.
-+        // A short phone pulse approximates a torque onset, not motor direction.
-+        // Protocol: njz3/vJoyIOFeederWithFFB DRIVEBOARD.md, Sega Rally section.
-+        int last_torque = 0;
-+        uint64_t last_feedback = 0;
-+        bool feedback_sent = false, feedback_active = false;
-+        float feedback_pulse = 0;
-+        machine->set_drive_command_observer([&](uint64_t now,uint8_t command) {
-+            if (!feedback_active) return;
-+            int torque;
-+            if ((command & 0xe0) == 0x80) torque = command & 31;
-+            else if ((command & 0xe0) == 0xc0) torque = -int(command & 31);
-+            else if (command == 0x00 || command == 0xff) torque = 0;
-+            else return;
-+            const bool onset = torque && torque != last_torque;
-+            last_torque = torque;
-+            if (onset && (!feedback_sent || now - last_feedback >= 80'000'000)) {
-+                feedback_sent = true;
-+                last_feedback = now;
-+                feedback_pulse = std::max(feedback_pulse,.25f + .75f*float(std::abs(torque))/31.f);
-+            }
++        app::rally::PhoneFeedback feedback;
++        app::rally::ContactOnset contact_onset;
++        bool feedback_active = false;
++        machine->set_drive_command_observer([&](uint64_t now, uint8_t command) {
++            if (feedback_active) feedback.drive(now, command);
 +        });
++        const bool has_contact = machine->set_player_contact_observer(
++            [&](uint64_t now, uint64_t frame, app::rally::PlayerContact contact) {
++                if (!feedback_active) return;
++                const float strength = contact_onset.new_impact(contact.kind, frame, contact.strength);
++                if (strength > 0) {
++                    feedback.impact(now, strength, contact.milliseconds);
++                    if (display_settings.show_fps)
++                        fprintf(stderr, "Haptic %s frame=%llu board_ns=%llu strength=%.3f duration_ms=%u\n",
++                            contact.kind == app::rally::PlayerContact::Kind::Wall ? "wall" : "car",
++                            static_cast<unsigned long long>(frame), static_cast<unsigned long long>(now),
++                            double(strength), contact.milliseconds);
++                }
++            });
++        if (!has_contact) fputs("Player collision haptics unavailable on this build\n", stderr);
 +        RallyPhoneFeedback(0);
 +#endif
          while(!quit) {
@@ -1338,7 +1476,7 @@
                          touch.visible=true;
                          touch_consumed=touch.down(event.tfinger.touchID,event.tfinger.fingerID,
                              event.tfinger.x*touch_width,event.tfinger.y*touch_height,
-@@ -471,15 +533,57 @@
+@@ -471,15 +533,58 @@
                  if(event.type==SDL_EVENT_WINDOW_RESIZED || event.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event.type==SDL_EVENT_WINDOW_SAFE_AREA_CHANGED) touch_layout();
              }
              controls.poll();
@@ -1356,7 +1494,8 @@
 +#ifdef SEGARALLY_IOS
 +            const bool allow_feedback = focused && !background && !display.open() && !quit && !stopped;
 +            if (allow_feedback != feedback_active) {
-+                last_torque = 0; feedback_sent = false; feedback_pulse = 0;
++                feedback = {};
++                contact_onset = {};
 +                if (allow_feedback) RallyPhoneFeedback(0);
 +            }
 +            feedback_active = allow_feedback;
@@ -1397,7 +1536,7 @@
              std::array<bool,app::segarally::action_count> touch_actions{};
              using Action=app::segarally::Action;
              for(const auto &[action,button]:std::array<std::pair<Action,rally::Button>,8>{{
-@@ -492,7 +596,7 @@
+@@ -492,7 +597,7 @@
              const auto before=machine->stats();
              // Display navigation cannot advance replay events or change the
              // remembered shifter while guest execution is paused.
@@ -1406,7 +1545,7 @@
              if(replay && replay->apply(before.frames_rendered,in)) {
                  fprintf(stderr,"Input replay event: frame=%llu instructions=%llu cycles=%llu in0=%02x steer=%02x gas=%02x brake=%02x\n",
                      static_cast<unsigned long long>(before.frames_rendered),static_cast<unsigned long long>(before.instructions),
-@@ -509,10 +613,23 @@
+@@ -509,10 +614,23 @@
                  if(focused && !controls.binding() && touch.steering_active()) in.analog[0]=touch.steering_adc();
                  if(!stopped && !quit) touch.consume();
              } else {controls.sample(touch_actions,false);touch.clear();}
@@ -1433,20 +1572,18 @@
                  const uint64_t completed=machine->stats().instructions;
                  if(instruction_limit && completed>=instruction_limit) {
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -527,6 +644,12 @@
+@@ -527,6 +645,10 @@
  #endif
                  const Uint64 step_start=audio_diagnostics?SDL_GetTicksNS():0;
                  const auto outcome=machine->run_until_frame(budget);
 +#ifdef SEGARALLY_IOS
-+                if (feedback_pulse > 0) {
-+                    RallyPhoneFeedback(feedback_pulse);
-+                    feedback_pulse = 0;
-+                }
++                const auto pulse = feedback.take(machine->stats().board_time_ns);
++                if (pulse.milliseconds) RallyPhoneFeedback(pulse.strength, pulse.milliseconds);
 +#endif
                  if(audio_diagnostics) max_step=std::max(max_step,SDL_GetTicksNS()-step_start);
  #ifdef SEGARALLY_INPUT_RECORDING
                  if(recorded_resume){recorded_resume->after=srally::host_input::Witness::of(machine->stats());recorded_resume->reason=outcome.reason;recorded_result=outcome;}
-@@ -539,7 +662,21 @@
+@@ -539,7 +661,21 @@
                         a.reference_cycles!=b.reference_cycles || a.frames_rendered!=b.frames_rendered)
                          throw std::runtime_error("Native software/GPU machines diverged before presentation");
                  }
@@ -1469,7 +1606,7 @@
                  else if(outcome.reason!=Machine::Reason::Budget) {
                      stopped=true;result=3;audio.clear();
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -571,7 +708,13 @@
+@@ -571,7 +707,13 @@
                          if(producer_at) max_producer_gap=std::max(max_producer_gap,now-producer_at);
                          producer_at=now;
                      }
@@ -1483,7 +1620,7 @@
                      if(audio_diagnostics) max_audio_push=std::max(max_audio_push,SDL_GetTicksNS()-push_start);
                  }
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -596,7 +739,14 @@
+@@ -596,7 +738,14 @@
  #endif
              }
              if(quit && !new_frame) break;
@@ -1499,7 +1636,7 @@
              const Uint64 presentation_start=audio_diagnostics?SDL_GetTicksNS():0;
              if(show_display_controls && new_frame) {display.set_open(true);show_display_controls=false;}
              display.set_touch_interface(touch.visible);
-@@ -606,8 +756,29 @@
+@@ -606,8 +755,29 @@
  #ifdef SEGARALLY_NATIVE_METAL
              if(native_metal) {
                  if(new_frame) ++displayed;
@@ -1531,7 +1668,7 @@
              } else
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
-@@ -683,7 +854,11 @@
+@@ -683,7 +853,11 @@
                  if(!stopped)terminal_kind=(frame_limit&&displayed>=frame_limit)?record::TerminalKind::FrameLimit:record::TerminalKind::InstructionLimit;
  #endif
              }
@@ -1544,13 +1681,14 @@
                  // Pace the host to the machine's exact board time, without changing device clocks.
                  const Uint64 deadline=start+stats.board_time_ns,now=SDL_GetTicksNS();
                  if(audio_diagnostics && now>deadline) max_lateness=std::max(max_lateness,now-deadline);
-@@ -705,6 +880,9 @@
+@@ -705,6 +879,10 @@
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
          if(native_vulkan) native_vulkan->drain();
 +#endif
 +#ifdef SEGARALLY_IOS
 +        machine->set_drive_command_observer({});
++        machine->set_player_contact_observer({});
  #endif
          audio.finish_output_capture();
          diagnostic_log(true);
@@ -1783,9 +1921,76 @@
      int wide_margin_ = 0;
      std::vector<uint32_t> polygon_rom_;
      std::vector<uint16_t> texture_rom_;
+--- a/src/runtime/model2a_bus.cpp
++++ b/src/runtime/model2a_bus.cpp
+@@ -50,6 +50,18 @@
+         buffer_[offset + 2] = 0x80;
+         buffer_[offset + 3] = 0x07;
+     }
++}
++
++uint32_t Model2ABus::peek_ram_dword(uint32_t address) const {
++    const std::vector<uint8_t> *region;
++    if (address >= 0x00200000 && address <= 0x0023fffc) region = &ram_;
++    else if (address >= 0x00500000 && address <= 0x005ffffc) region = &work_;
++    else return 0;
++
++    const size_t offset = address & 0x000fffffu;
++    uint32_t value = 0;
++    for (unsigned i = 0; i < 4; ++i) value |= uint32_t((*region)[offset + i]) << (8 * i);
++    return value;
+ }
+ 
+ Model2ABus::Mapping Model2ABus::mapping(uint32_t address)
+--- a/src/runtime/model2a_bus.h
++++ b/src/runtime/model2a_bus.h
+@@ -41,6 +41,8 @@
+     void set_before_access(std::function<void()> callback) { before_access_ = std::move(callback); }
+     // Width accesses stay within one mapping. Cpu's unaligned instruction
+     // helpers split into byte accesses, preserving mirror/boundary behavior.
++    // Observe ordinary RAM without invoking timing or device callbacks.
++    uint32_t peek_ram_dword(uint32_t address) const;
+     uint32_t fetch(uint32_t address) override;
+     uint8_t read_byte(uint32_t address) override;
+     uint16_t read_word(uint32_t address) override;
 --- a/src/runtime/model2a_machine.cpp
 +++ b/src/runtime/model2a_machine.cpp
-@@ -404,6 +404,13 @@
+@@ -1,4 +1,5 @@
+ #include "runtime/model2a_machine.h"
++#include "app/rally_motion/player_contact.hpp"
+ #include "runtime/model2a_clock.h"
+ #include "runtime/gen_support.h"
+ #ifdef M2_SRALLY_CONTROL
+@@ -60,6 +61,7 @@
+     uint64_t boundary_target = 0, boundary_first_frame = 0, prepared_count = 0;
+     bool boundary_until_frame = false, boundary_prepared = false;
+     Reason boundary_reason = Reason::Budget;
++    std::function<void(uint64_t, uint64_t, app::rally::PlayerContact)> player_contact;
+ #endif
+ #ifdef M2_SRALLY_CONTROL
+     std::unique_ptr<Model2AControl> control;
+@@ -290,10 +292,19 @@
+     static BoundaryAction instruction_boundary(void *context, uint64_t) {
+         auto &self = *static_cast<Impl *>(context);
+         const BoundaryAction action = self.prepare_instruction();
+-        if (action == BoundaryAction::Continue)
++        if (action == BoundaryAction::Continue) {
+             // Only a known generated label calls here. Record its attempted
+             // instruction before live-word guards, never a missing target.
+             self.previous_dispatch = self.cpu.m_IP;
++            if (self.player_contact) {
++                app::rally::observe_player_contact(self.cpu.m_IP, self.cpu.m_r,
++                    [&](uint32_t address) { return self.bus.peek_ram_dword(address); },
++                    [](void *context, app::rally::PlayerContact contact) {
++                        auto &machine = *static_cast<Impl *>(context);
++                        machine.player_contact(machine.clock.now_ns(), machine.frames_rendered, contact);
++                    }, &self);
++            }
++        }
+         return action;
+     }
+ #endif
+@@ -404,6 +415,13 @@
  #endif
      return s;
  }
@@ -1799,7 +2004,7 @@
  Video &Model2AMachine::video() {
  #ifdef M2_SRALLY_VIDEO
      if (impl_->video) return impl_->video->video();
-@@ -426,6 +433,22 @@
+@@ -426,6 +444,33 @@
  #endif
      return {};
  }
@@ -1819,12 +2024,23 @@
 +    return false;
 +}
 +
++bool Model2AMachine::set_player_contact_observer(
++    std::function<void(uint64_t, uint64_t, app::rally::PlayerContact)> observer) {
++#ifdef M2_INSTRUCTION_BOUNDARY_HOOK
++    if (impl_->options.instruction_boundary_hook) {
++        impl_->player_contact = std::move(observer);
++        return true;
++    }
++#endif
++    return false;
++}
++
  Model2AIO::Inputs &Model2AMachine::inputs() {
  #ifdef M2_SRALLY_IO
      if (impl_->io) return impl_->io->inputs;
 --- a/src/runtime/model2a_machine.h
 +++ b/src/runtime/model2a_machine.h
-@@ -3,12 +3,14 @@
+@@ -3,12 +3,16 @@
  #pragma once
  #include "runtime/model2a_bus.h"
  #include "runtime/model2a_io.h"
@@ -1833,13 +2049,15 @@
  #include <string>
  #include <vector>
  
++namespace app::rally { struct PlayerContact; }
++
  namespace rt {
  class Video;
 +class Geo;
  class Model2AMachine {
  public:
      struct Images {
-@@ -62,7 +64,11 @@
+@@ -62,7 +66,14 @@
      const Cpu &cpu() const;
      const Model2ABus::Diagnostics &diagnostics() const;
      Video &video();
@@ -1848,6 +2066,9 @@
 +    // Reports every guest write, including the first and repeated values.
 +    // This is a raw drive-board transport; command meaning is game-specific.
 +    bool set_drive_command_observer(std::function<void(uint64_t, uint8_t)> observer);
++    // Requires the audited instruction boundary configuration used on iOS.
++    bool set_player_contact_observer(
++        std::function<void(uint64_t, uint64_t, app::rally::PlayerContact)> observer);
      std::vector<uint8_t> save_eeprom() const;
      void load_eeprom(const std::vector<uint8_t> &image);
      std::vector<uint8_t> save_backup() const;
