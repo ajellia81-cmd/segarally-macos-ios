@@ -70,7 +70,7 @@
              XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "")
      endif()
 -    target_link_libraries(${HOST_TARGET} PRIVATE "-framework UIKit" "-framework Foundation")
-+    target_link_libraries(${HOST_TARGET} PRIVATE "-framework UIKit" "-framework Foundation" "-framework GameController")
++    target_link_libraries(${HOST_TARGET} PRIVATE "-framework UIKit" "-framework Foundation" "-framework GameController" "-framework CoreHaptics")
  else()
      add_executable(${HOST_TARGET} ${SOURCES})
      set(ASSET_DEST "$<TARGET_FILE_DIR:${HOST_TARGET}>/assets")
@@ -103,27 +103,64 @@
          <string>UIInterfaceOrientationLandscapeRight</string>
 --- a/platform/segarally/ios/bootstrap.mm
 +++ b/platform/segarally/ios/bootstrap.mm
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  // SDL3 scene startup follows the working Daytona/Sega Rally iOS bootstrap.
  #import <Foundation/Foundation.h>
  #import <UIKit/UIKit.h>
++#import <CoreHaptics/CoreHaptics.h>
 +#import <GameController/GameController.h>
  #ifndef SDL_MAIN_HANDLED
  #define SDL_MAIN_HANDLED
  #endif
-@@ -13,6 +14,42 @@
+@@ -13,6 +15,78 @@
  #include <unistd.h>
  
  extern int segarally_host_main(int argc, char **argv);
 +
++// Reuse Port0r's checked continuous-pattern playback and prewarm without
++// vibrating. The native Rally drive-command source is a separate layer.
 +void RallyPhoneFeedback(float strength)
 +{
 +    void (^play)(void) = ^{
-+        static UIImpactFeedbackGenerator *motor;
++        static CHHapticEngine *engine;
++        static id<CHHapticPatternPlayer> player;
++        static UIImpactFeedbackGenerator *fallback;
 +        if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-+        if (!motor) motor = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-+        if (strength > 0) [motor impactOccurredWithIntensity:strength];
-+        [motor prepare];
++        if ([CHHapticEngine capabilitiesForHardware].supportsHaptics) {
++            if (!engine) {
++                engine = [[CHHapticEngine alloc] initAndReturnError:nullptr];
++                engine.playsHapticsOnly = YES;
++                engine.autoShutdownEnabled = NO;
++                __weak CHHapticEngine *current = engine;
++                engine.resetHandler = ^{
++                    dispatch_async(dispatch_get_main_queue(), ^{
++                        if (engine == current) { player = nil; engine = nil; }
++                    });
++                };
++                engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
++                    (void)reason;
++                    dispatch_async(dispatch_get_main_queue(), ^{
++                        if (engine == current) { player = nil; engine = nil; }
++                    });
++                };
++            }
++            if ([engine startAndReturnError:nullptr]) {
++                if (strength <= 0) return;
++                auto *intensity = [[CHHapticEventParameter alloc]
++                    initWithParameterID:CHHapticEventParameterIDHapticIntensity value:strength];
++                auto *pulse = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
++                    parameters:@[intensity] relativeTime:0 duration:0.08];
++                auto *pattern = [[CHHapticPattern alloc] initWithEvents:@[pulse] parameters:@[] error:nullptr];
++                id<CHHapticPatternPlayer> next = pattern ? [engine createPlayerWithPattern:pattern error:nullptr] : nil;
++                if (next) {
++                    [player stopAtTime:CHHapticTimeImmediate error:nullptr];
++                    if ([next startAtTime:CHHapticTimeImmediate error:nullptr]) { player = next; return; }
++                }
++            }
++        }
++        if (!fallback) fallback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
++        if (strength > 0) [fallback impactOccurredWithIntensity:strength];
++        [fallback prepare];
 +    };
 +    if (NSThread.isMainThread) play();
 +    else dispatch_async(dispatch_get_main_queue(),play);
@@ -154,18 +191,20 @@
  
  static int app_main(int argc, char **argv)
  {
-@@ -27,6 +64,10 @@
+@@ -27,6 +101,12 @@
              return 1;
          }
          [work setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
-+        NSURL *downloads = [[files URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject
-+                            URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
++        NSURL *documents = [files URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
++        NSURL *fpsFile = [documents URLByAppendingPathComponent:@"segarally-fps.csv"];
++        if (fpsFile) setenv("SEGARALLY_FPS_LOG",fpsFile.path.fileSystemRepresentation,1);
++        NSURL *downloads = [documents URLByAppendingPathComponent:@"Downloads" isDirectory:YES];
 +        if (downloads && [files createDirectoryAtURL:downloads withIntermediateDirectories:YES attributes:nil error:nil])
 +            setenv("SEGARALLY_DOWNLOADS_DIR", downloads.path.fileSystemRepresentation, 1);
          NSString *assets = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"assets"];
          setenv("SEGARALLY_DATA_DIR", assets.fileSystemRepresentation, 1);
          setenv("SEGARALLY_SAVE_DIR", work.path.fileSystemRepresentation, 1);
-@@ -57,19 +98,12 @@
+@@ -57,19 +137,12 @@
  
  int main(int argc, char **argv)
  {
@@ -213,12 +252,14 @@
      bool capture(const std::filesystem::path &);
 --- a/src/app/native/metal/metal_presenter.mm
 +++ b/src/app/native/metal/metal_presenter.mm
-@@ -14,10 +14,43 @@
+@@ -14,10 +14,45 @@
  #include <deque>
  #include <fstream>
  #include <vector>
 +#if TARGET_OS_IOS
 +#include <mutex>
++#include <cstdlib>
++#include <locale>
 +#include <imgui.h>
 +#endif
 +
@@ -257,7 +298,7 @@
  std::string describe(NSError *error) {
      return error ? std::string(error.localizedDescription.UTF8String) : "unknown Metal error";
  }
-@@ -26,6 +59,33 @@
+@@ -26,6 +61,66 @@
      SDL_Window *window = nullptr;
      SDL_MetalView view = nullptr;
      CAMetalLayer *layer = nil;
@@ -268,6 +309,7 @@
 +        uint64_t generation = 0;
 +        double first = 0, last = 0, output_rate = 0, blend_rate = 0;
 +        unsigned frames = 0, blends = 0;
++        uint64_t sample = 0;
 +        void reset() {
 +            std::lock_guard lock(mutex);
 +            ++generation; first = last = output_rate = blend_rate = 0;
@@ -281,17 +323,49 @@
 +            ++frames; blends += blended;
 +            if (const double seconds = now - first; seconds >= 1.0) {
 +                output_rate = frames / seconds; blend_rate = blends / seconds;
++                ++sample;
 +                first = now; frames = blends = 0;
 +            }
 +        }
 +    };
 +    std::shared_ptr<PresentRates> rates = std::make_shared<PresentRates>();
 +    bool measuring = false;
++    std::ofstream fps_log;
++    bool fps_log_attempted = false;
++    uint64_t fps_sample_written = 0;
++    unsigned fps_rows = 0;
++
++    void write_fps_sample() {
++        // The presentation callback only updates counters. Write on the host
++        // thread at most once per measurement window, with a bounded file.
++        if (fps_rows >= 3600) return;
++        uint64_t sample;
++        double time, output, blended;
++        {
++            std::lock_guard lock(rates->mutex);
++            sample = rates->sample;
++            if (sample == fps_sample_written || rates->output_rate <= 0) return;
++            time = rates->last; output = rates->output_rate; blended = rates->blend_rate;
++        }
++        fps_sample_written = sample;
++        if (!fps_log_attempted) {
++            fps_log_attempted = true;
++            if (const char *path = std::getenv("SEGARALLY_FPS_LOG")) {
++                fps_log.open(path,std::ios::out | std::ios::trunc);
++                fps_log.imbue(std::locale::classic());
++                if (fps_log) fps_log << "metal_presented_seconds,output_fps,interpolated_fps\n";
++            }
++        }
++        if (!fps_log) return;
++        fps_log << std::fixed << time << ',' << output << ',' << blended << '\n';
++        fps_log.flush();
++        ++fps_rows;
++    }
 +#endif
      id<MTLDevice> device = nil;
      id<MTLCommandQueue> queue = nil;
      id<MTLTexture> screen = nil;
-@@ -35,6 +95,21 @@
+@@ -35,6 +130,21 @@
      MetalModel2 model2;
      MetalCrt crt;
      bool screen_ready = false, accurate_textures = false;
@@ -313,7 +387,7 @@
      Stats counts;
      std::string error;
  
-@@ -46,7 +121,14 @@
+@@ -46,7 +156,14 @@
                  command.status != MTLCommandBufferStatusError) break;
              [command waitUntilCompleted];
              if (command.status != MTLCommandBufferStatusCompleted) {
@@ -329,7 +403,7 @@
              }
              pending.pop_front();
          }
-@@ -113,9 +195,31 @@
+@@ -113,9 +230,31 @@
  const std::string &MetalPresenter::error() const { return impl_->error; }
  MetalPresenter::Stats MetalPresenter::stats() const { return impl_->counts; }
  void *MetalPresenter::metal_device() const { return (__bridge void *)impl_->device; }
@@ -361,7 +435,7 @@
      s.model2.shutdown(); s.crt.shutdown(); s.plain = nil; s.nearest = s.linear = nil; s.screen = nil;
      s.queue = nil; s.layer = nil; s.device = nil;
      if (s.view) SDL_Metal_DestroyView(s.view);
-@@ -137,21 +241,37 @@
+@@ -137,21 +276,40 @@
  #endif
      s.layer.maximumDrawableCount = 3;
      s.queue = [s.device newCommandQueue];
@@ -402,10 +476,13 @@
 +    if (!can_submit_gpu_work()) return true;
      if (!s.retire(false)) return false;
 +    if (!can_submit_gpu_work()) return true;
++#if TARGET_OS_IOS
++    if (s.measuring) s.write_fps_sample();
++#endif
      id<CAMetalDrawable> drawable = nil;
      int pixel_w = 0, pixel_h = 0;
      if (!SDL_GetWindowSizeInPixels(s.window,&pixel_w,&pixel_h)) {
-@@ -168,26 +288,71 @@
+@@ -168,26 +326,71 @@
          ui_pass.colorAttachments[0].texture = drawable.texture;
          ui_pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
          ui_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -484,7 +561,7 @@
                      s.error = s.crt.error(); return false;
                  }
              } else if (!s.present_plain(command,target,viewport,settings.linear_filter)) return false;
-@@ -201,19 +366,43 @@
+@@ -201,19 +404,43 @@
          if (!panel.render_metal((__bridge void *)command,(__bridge void *)encoder)) {
              [encoder endEncoding]; s.error = panel.error(); return false;
          }
@@ -1019,7 +1096,7 @@
      Action binding_action() const {return capture_action_;}
 --- a/src/app/segarally_display.cpp
 +++ b/src/app/segarally_display.cpp
-@@ -345,7 +345,22 @@
+@@ -345,7 +345,23 @@
          if (ImGui::RadioButton("Smooth",settings.linear_filter)) settings.linear_filter=true;
          ImGui::SameLine();if (ImGui::RadioButton("Sharp",!settings.linear_filter)) settings.linear_filter=false;
          ImGui::SetItemTooltip("Choose smooth or sharp scaling when CRT effects are off.");
@@ -1031,6 +1108,7 @@
 +            settings.render_scale = resolution >= 4 ? (resolution == 5 ? 5 : 0) : resolution + 1;
 +        ImGui::Checkbox("Fill screen (wider 3D view)",&settings.widescreen);
 +        ImGui::Checkbox("Show FPS",&settings.show_fps);
++        ImGui::SetItemTooltip("Records actual Metal output and interpolated FPS in segarally-fps.csv.");
 +#endif
 +#ifdef SEGARALLY_IOS
 +        ImGui::BeginDisabled(settings.widescreen || settings.render_scale==5);
@@ -1042,7 +1120,7 @@
          ImGui::SetItemTooltip("Use whole-number scaling to keep pixels evenly sized.");
          ImGui::Checkbox("Accurate textures",&settings.accurate_textures);
          ImGui::SetItemTooltip("Improves texture detail and edges. May reduce performance.");
-@@ -395,7 +410,10 @@
+@@ -395,7 +411,10 @@
                          if (s.touch_interface?ImGui::Button("Clear##key",ImVec2(-1,0)):ImGui::SmallButton("Clear##key"))
                              controls.clear_binding(action,segarally::Source::Keyboard);
                          ImGui::PopID();ImGui::TableNextColumn();ImGui::PushID("Controller");ImGui::TextUnformatted("Controller");
@@ -1054,7 +1132,7 @@
                          const bool can_bind_pad=options.gamepad_enabled && controls.connected();
                          ImGui::BeginDisabled(!can_bind_pad);
                          if (ImGui::Button(padname.c_str(),ImVec2(-1,0))) {
-@@ -404,6 +422,13 @@
+@@ -404,6 +423,13 @@
                          if (!can_bind_pad && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                              ImGui::SetTooltip("Connect and enable a controller before assigning a binding.");
                          ImGui::EndDisabled();
