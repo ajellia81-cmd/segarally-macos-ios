@@ -103,7 +103,7 @@
          <string>UIInterfaceOrientationLandscapeRight</string>
 --- a/platform/segarally/ios/bootstrap.mm
 +++ b/platform/segarally/ios/bootstrap.mm
-@@ -1,6 +1,8 @@
+@@ -1,11 +1,14 @@
  // SDL3 scene startup follows the working Daytona/Sega Rally iOS bootstrap.
  #import <Foundation/Foundation.h>
  #import <UIKit/UIKit.h>
@@ -112,58 +112,119 @@
  #ifndef SDL_MAIN_HANDLED
  #define SDL_MAIN_HANDLED
  #endif
-@@ -13,6 +15,78 @@
+ #include <SDL3/SDL.h>
+ #include <SDL3/SDL_main.h>
++#include "app/rally_motion/phone_feedback.hpp"
+ #include <cstdio>
+ #include <cstdlib>
+ #include <exception>
+@@ -13,6 +16,133 @@
  #include <unistd.h>
  
  extern int segarally_host_main(int argc, char **argv);
 +
-+// Reuse Port0r's checked continuous-pattern playback and prewarm without
-+// vibrating. The native Rally drive-command source is a separate layer.
-+void RallyPhoneFeedback(float strength, unsigned milliseconds)
++// Touch and controller play both use the phone's haptics. Collision onset
++// is a sharp transient, with the original short pulse as its tail.
++void RallyPhoneFeedback(app::rally::FeedbackPulse feedback, bool diagnostics)
 +{
 +    void (^play)(void) = ^{
-+        static CHHapticEngine *engine;
-+        static id<CHHapticPatternPlayer> player;
-+        static UIImpactFeedbackGenerator *fallback;
-+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-+        if ([CHHapticEngine capabilitiesForHardware].supportsHaptics) {
-+            if (!engine) {
-+                engine = [[CHHapticEngine alloc] initAndReturnError:nullptr];
-+                engine.playsHapticsOnly = YES;
-+                engine.autoShutdownEnabled = NO;
-+                __weak CHHapticEngine *current = engine;
-+                engine.resetHandler = ^{
-+                    dispatch_async(dispatch_get_main_queue(), ^{
-+                        if (engine == current) { player = nil; engine = nil; }
-+                    });
-+                };
-+                engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
-+                    (void)reason;
-+                    dispatch_async(dispatch_get_main_queue(), ^{
-+                        if (engine == current) { player = nil; engine = nil; }
-+                    });
-+                };
++        @autoreleasepool {
++            static CHHapticEngine *engine;
++            static bool engineRunning;
++            static id<CHHapticPatternPlayer> player;
++            static UIImpactFeedbackGenerator *roadFallback;
++            static UIImpactFeedbackGenerator *collisionFallback;
++            static uint64_t collisionUntilNs;
++            if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
++                if (feedback.collision && diagnostics)
++                    fputs("Haptic playback collision: inactive application\n", stderr);
++                return;
 +            }
-+            if ([engine startAndReturnError:nullptr]) {
-+                if (strength <= 0) return;
-+                auto *intensity = [[CHHapticEventParameter alloc]
-+                    initWithParameterID:CHHapticEventParameterIDHapticIntensity value:strength];
-+                auto *pulse = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
-+                    parameters:@[intensity] relativeTime:0 duration:double(milliseconds) / 1000.0];
-+                auto *pattern = [[CHHapticPattern alloc] initWithEvents:@[pulse] parameters:@[] error:nullptr];
-+                id<CHHapticPatternPlayer> next = pattern ? [engine createPlayerWithPattern:pattern error:nullptr] : nil;
-+                if (next) {
-+                    [player stopAtTime:CHHapticTimeImmediate error:nullptr];
-+                    if ([next startAtTime:CHHapticTimeImmediate error:nullptr]) { player = next; return; }
++            const uint64_t now = SDL_GetTicksNS();
++            if (!feedback.collision && feedback.milliseconds && now < collisionUntilNs) return;
++
++            NSError *error = nil;
++            if ([CHHapticEngine capabilitiesForHardware].supportsHaptics) {
++                if (!engine) {
++                    engine = [[CHHapticEngine alloc] initAndReturnError:&error];
++                    engine.playsHapticsOnly = YES;
++                    engine.autoShutdownEnabled = NO;
++                    __weak CHHapticEngine *current = engine;
++                    void (^recover)(void) = ^{
++                        dispatch_async(dispatch_get_main_queue(), ^{
++                            if (engine && engine == current) {
++                                player = nil;
++                                engine = nil;
++                                engineRunning = false;
++                            }
++                        });
++                    };
++                    engine.resetHandler = recover;
++                    engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
++                        (void)reason;
++                        recover();
++                    };
++                }
++                if (engine && !engineRunning) engineRunning = [engine startAndReturnError:&error];
++                if (engineRunning && feedback.milliseconds) {
++                    auto *tailIntensity = [[CHHapticEventParameter alloc]
++                        initWithParameterID:CHHapticEventParameterIDHapticIntensity value:feedback.strength];
++                    auto *tail = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
++                        parameters:@[tailIntensity] relativeTime:0 duration:double(feedback.milliseconds) / 1000.0];
++                    NSArray<CHHapticEvent *> *events = @[tail];
++                    if (feedback.collision) {
++                        auto *impactIntensity = [[CHHapticEventParameter alloc]
++                            initWithParameterID:CHHapticEventParameterIDHapticIntensity
++                            value:std::max(.85f, feedback.strength)];
++                        auto *sharpness = [[CHHapticEventParameter alloc]
++                            initWithParameterID:CHHapticEventParameterIDHapticSharpness value:1.0f];
++                        auto *impact = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient
++                            parameters:@[impactIntensity, sharpness] relativeTime:0];
++                        events = @[impact, tail];
++                    }
++                    auto *pattern = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&error];
++                    id<CHHapticPatternPlayer> next = pattern ? [engine createPlayerWithPattern:pattern error:&error] : nil;
++                    if (next) {
++                        [player stopAtTime:CHHapticTimeImmediate error:nil];
++                        player = nil;
++                        if ([next startAtTime:CHHapticTimeImmediate error:&error]) {
++                            player = next;
++                            if (feedback.collision) {
++                                collisionUntilNs = SDL_GetTicksNS() + uint64_t(feedback.milliseconds) * 1'000'000;
++                                if (diagnostics) fputs("Haptic playback collision: Core Haptics accepted\n", stderr);
++                            }
++                            return;
++                        }
++                        engineRunning = false;
++                    }
 +                }
 +            }
++
++            if (!collisionFallback)
++                collisionFallback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
++            if (!roadFallback)
++                roadFallback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
++            if (!feedback.milliseconds) {
++                [collisionFallback prepare];
++                [roadFallback prepare];
++                return;
++            }
++            if (feedback.collision) {
++                [player stopAtTime:CHHapticTimeImmediate error:nil];
++                player = nil;
++                [collisionFallback impactOccurredWithIntensity:std::max(.85f, feedback.strength)];
++                [collisionFallback prepare];
++                collisionUntilNs = SDL_GetTicksNS() + uint64_t(feedback.milliseconds) * 1'000'000;
++                if (diagnostics) fprintf(stderr, "Haptic playback collision: UIKit fallback, Core Haptics code=%ld\n",
++                    static_cast<long>(error.code));
++            } else {
++                [roadFallback impactOccurredWithIntensity:feedback.strength];
++                [roadFallback prepare];
++            }
 +        }
-+        if (!fallback) fallback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-+        if (strength > 0) [fallback impactOccurredWithIntensity:strength];
-+        [fallback prepare];
 +    };
 +    if (NSThread.isMainThread) play();
-+    else dispatch_async(dispatch_get_main_queue(),play);
++    else dispatch_async(dispatch_get_main_queue(), play);
 +}
 +
 +bool RallyBackboneSelect(const char *sdlName)
@@ -191,7 +252,7 @@
  
  static int app_main(int argc, char **argv)
  {
-@@ -27,6 +101,24 @@
+@@ -27,6 +157,24 @@
              return 1;
          }
          [work setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
@@ -216,7 +277,7 @@
          NSString *assets = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"assets"];
          setenv("SEGARALLY_DATA_DIR", assets.fileSystemRepresentation, 1);
          setenv("SEGARALLY_SAVE_DIR", work.path.fileSystemRepresentation, 1);
-@@ -57,19 +149,12 @@
+@@ -57,19 +205,12 @@
  
  int main(int argc, char **argv)
  {
@@ -1024,7 +1085,7 @@
 +}
 --- /dev/null
 +++ b/src/app/rally_motion/phone_feedback.hpp
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,59 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -1037,6 +1098,7 @@
 +struct FeedbackPulse {
 +    float strength = 0;
 +    unsigned milliseconds = 0;
++    bool collision = false;
 +};
 +
 +class PhoneFeedback {
@@ -1065,7 +1127,7 @@
 +    void impact(uint64_t now, float strength, unsigned milliseconds) {
 +        if (!milliseconds || !(strength > 0) || !std::isfinite(strength)) return;
 +        if (!impact_.milliseconds || strength > impact_.strength)
-+            impact_ = {std::min(strength, 1.f), milliseconds};
++            impact_ = {std::min(strength, 1.f), milliseconds, true};
 +        impact_until_ = now + uint64_t(impact_.milliseconds) * 1'000'000;
 +    }
 +
@@ -1362,7 +1424,7 @@
 +#ifdef SEGARALLY_IOS
 +#include "app/rally_motion/phone_feedback.hpp"
 +#include "app/rally_motion/player_contact.hpp"
-+extern void RallyPhoneFeedback(float strength, unsigned milliseconds = 0);
++extern void RallyPhoneFeedback(app::rally::FeedbackPulse pulse, bool diagnostics = false);
 +#endif
  #include "app/gpu/gpu_renderer.h"
  #include "app/gpu/crt_renderer.h"
@@ -1458,7 +1520,7 @@
 +                }
 +            });
 +        if (!has_contact) fputs("Player collision haptics unavailable on this build\n", stderr);
-+        RallyPhoneFeedback(0);
++        RallyPhoneFeedback({});
 +#endif
          while(!quit) {
              const Uint64 input_start=audio_diagnostics?SDL_GetTicksNS():0;
@@ -1496,7 +1558,7 @@
 +            if (allow_feedback != feedback_active) {
 +                feedback = {};
 +                contact_onset = {};
-+                if (allow_feedback) RallyPhoneFeedback(0);
++                if (allow_feedback) RallyPhoneFeedback({});
 +            }
 +            feedback_active = allow_feedback;
 +#endif
@@ -1578,7 +1640,7 @@
                  const auto outcome=machine->run_until_frame(budget);
 +#ifdef SEGARALLY_IOS
 +                const auto pulse = feedback.take(machine->stats().board_time_ns);
-+                if (pulse.milliseconds) RallyPhoneFeedback(pulse.strength, pulse.milliseconds);
++                if (pulse.milliseconds) RallyPhoneFeedback(pulse, display_settings.show_fps);
 +#endif
                  if(audio_diagnostics) max_step=std::max(max_step,SDL_GetTicksNS()-step_start);
  #ifdef SEGARALLY_INPUT_RECORDING
