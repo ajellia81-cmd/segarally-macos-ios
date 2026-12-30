@@ -1942,6 +1942,17 @@
  }
  
  Model2ABus::Mapping Model2ABus::mapping(uint32_t address)
+--- a/src/runtime/model2a_bus.h
++++ b/src/runtime/model2a_bus.h
+@@ -41,6 +41,8 @@
+     void set_before_access(std::function<void()> callback) { before_access_ = std::move(callback); }
+     // Width accesses stay within one mapping. Cpu's unaligned instruction
+     // helpers split into byte accesses, preserving mirror/boundary behavior.
++    // Observe ordinary RAM without invoking timing or device callbacks.
++    uint32_t peek_ram_dword(uint32_t address) const;
+     uint32_t fetch(uint32_t address) override;
+     uint8_t read_byte(uint32_t address) override;
+     uint16_t read_word(uint32_t address) override;
 --- a/src/runtime/model2a_machine.cpp
 +++ b/src/runtime/model2a_machine.cpp
 @@ -1,4 +1,5 @@
