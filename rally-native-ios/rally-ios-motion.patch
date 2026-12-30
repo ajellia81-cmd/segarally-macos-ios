@@ -305,7 +305,15 @@
  }
 --- a/src/app/native/metal/metal_presenter.h
 +++ b/src/app/native/metal/metal_presenter.h
-@@ -21,6 +21,8 @@
+@@ -13,6 +13,7 @@
+ class MetalPresenter {
+ public:
+     struct Stats { uint64_t game_frames = 0, presented_frames = 0, skipped_drawables = 0; };
++    enum class MotionPresentation : unsigned { Interpolated, Inactive, PairRejected, Late, Empty };
+     MetalPresenter();
+     ~MetalPresenter();
+     MetalPresenter(const MetalPresenter &) = delete;
+@@ -21,6 +22,8 @@
      // input and audio. Only SDL_Metal_* connects its view to CAMetalLayer.
      bool init(SDL_Window *);
      void shutdown();
@@ -314,18 +322,24 @@
      void *metal_device() const; // Borrowed id<MTLDevice>, valid until shutdown.
      const std::string &error() const;
      Stats stats() const;
-@@ -28,7 +30,7 @@
+@@ -28,7 +31,7 @@
      // controls affect this frame. A hidden/minimized/unavailable drawable still
      // permits offscreen game updates. Settings render last, outside CRT effects.
      bool render(const rt::Video &, DisplaySettings &, bool update_game, bool has_game,
 -                DisplayPanel &, const std::function<void()> &overlay = {});
-+                DisplayPanel &, const std::function<void()> &overlay = {}, bool interpolated = false);
++                DisplayPanel &, const std::function<void()> &overlay = {}, MotionPresentation motion = MotionPresentation::Inactive);
      bool wait_idle(); // Drain before the panel/device is destroyed; errors propagate.
      // Same 496x384 P6 RGB capture as the SDL path, before CRT and Settings.
      bool capture(const std::filesystem::path &);
 --- a/src/app/native/metal/metal_presenter.mm
 +++ b/src/app/native/metal/metal_presenter.mm
-@@ -14,10 +14,45 @@
+@@ -9,15 +9,51 @@
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <TargetConditionals.h>
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <cstdio>
  #include <deque>
  #include <fstream>
  #include <vector>
@@ -371,7 +385,7 @@
  std::string describe(NSError *error) {
      return error ? std::string(error.localizedDescription.UTF8String) : "unknown Metal error";
  }
-@@ -26,6 +61,66 @@
+@@ -26,6 +62,73 @@
      SDL_Window *window = nullptr;
      SDL_MetalView view = nullptr;
      CAMetalLayer *layer = nil;
@@ -381,23 +395,27 @@
 +        std::mutex mutex;
 +        uint64_t generation = 0;
 +        double first = 0, last = 0, output_rate = 0, blend_rate = 0;
-+        unsigned frames = 0, blends = 0;
++        unsigned frames = 0;
++        std::array<unsigned, 5> motion_counts{};
++        std::array<double, 5> motion_rates{};
 +        uint64_t sample = 0;
 +        void reset() {
 +            std::lock_guard lock(mutex);
 +            ++generation; first = last = output_rate = blend_rate = 0;
-+            frames = blends = 0;
++            frames = 0; motion_counts = {}; motion_rates = {};
 +        }
-+        void record(uint64_t expected, double now, bool blended) {
++        void record(uint64_t expected, double now, MotionPresentation motion) {
 +            std::lock_guard lock(mutex);
 +            if (generation != expected || now <= 0 || now <= last) return;
 +            last = now;
 +            if (!first) { first = now; return; }
-+            ++frames; blends += blended;
++            ++frames; ++motion_counts[static_cast<unsigned>(motion)];
 +            if (const double seconds = now - first; seconds >= 1.0) {
-+                output_rate = frames / seconds; blend_rate = blends / seconds;
++                output_rate = frames / seconds;
++                for (size_t i = 0; i < motion_counts.size(); ++i) motion_rates[i] = motion_counts[i] / seconds;
++                blend_rate = motion_rates[static_cast<unsigned>(MotionPresentation::Interpolated)];
 +                ++sample;
-+                first = now; frames = blends = 0;
++                first = now; frames = 0; motion_counts = {};
 +            }
 +        }
 +    };
@@ -413,12 +431,13 @@
 +        // thread at most once per measurement window, with a bounded file.
 +        if (fps_rows >= 3600) return;
 +        uint64_t sample;
-+        double time, output, blended;
++        double time, output;
++        std::array<double, 5> motion_rates;
 +        {
 +            std::lock_guard lock(rates->mutex);
 +            sample = rates->sample;
 +            if (sample == fps_sample_written || rates->output_rate <= 0) return;
-+            time = rates->last; output = rates->output_rate; blended = rates->blend_rate;
++            time = rates->last; output = rates->output_rate; motion_rates = rates->motion_rates;
 +        }
 +        fps_sample_written = sample;
 +        if (!fps_log_attempted) {
@@ -426,11 +445,13 @@
 +            if (const char *path = std::getenv("SEGARALLY_FPS_LOG")) {
 +                fps_log.open(path,std::ios::out | std::ios::trunc);
 +                fps_log.imbue(std::locale::classic());
-+                if (fps_log) fps_log << "metal_presented_seconds,output_fps,interpolated_fps\n";
++                if (fps_log) fps_log << "metal_presented_seconds,output_fps,interpolated_fps,inactive_fps,pair_rejected_fps,late_fps,empty_replay_fps\n";
 +            }
 +        }
 +        if (!fps_log) return;
-+        fps_log << std::fixed << time << ',' << output << ',' << blended << '\n';
++        fps_log << std::fixed << time << ',' << output;
++        for (const auto rate : motion_rates) fps_log << ',' << rate;
++        fps_log << '\n';
 +        fps_log.flush();
 +        ++fps_rows;
 +    }
@@ -438,7 +459,7 @@
      id<MTLDevice> device = nil;
      id<MTLCommandQueue> queue = nil;
      id<MTLTexture> screen = nil;
-@@ -35,6 +130,21 @@
+@@ -35,6 +138,21 @@
      MetalModel2 model2;
      MetalCrt crt;
      bool screen_ready = false, accurate_textures = false;
@@ -460,7 +481,7 @@
      Stats counts;
      std::string error;
  
-@@ -46,7 +156,14 @@
+@@ -46,7 +164,14 @@
                  command.status != MTLCommandBufferStatusError) break;
              [command waitUntilCompleted];
              if (command.status != MTLCommandBufferStatusCompleted) {
@@ -476,7 +497,7 @@
              }
              pending.pop_front();
          }
-@@ -113,9 +230,31 @@
+@@ -113,9 +238,31 @@
  const std::string &MetalPresenter::error() const { return impl_->error; }
  MetalPresenter::Stats MetalPresenter::stats() const { return impl_->counts; }
  void *MetalPresenter::metal_device() const { return (__bridge void *)impl_->device; }
@@ -508,7 +529,7 @@
      s.model2.shutdown(); s.crt.shutdown(); s.plain = nil; s.nearest = s.linear = nil; s.screen = nil;
      s.queue = nil; s.layer = nil; s.device = nil;
      if (s.view) SDL_Metal_DestroyView(s.view);
-@@ -137,21 +276,40 @@
+@@ -137,21 +284,40 @@
  #endif
      s.layer.maximumDrawableCount = 3;
      s.queue = [s.device newCommandQueue];
@@ -535,7 +556,7 @@
  }}
  bool MetalPresenter::render(const rt::Video &video, DisplaySettings &settings, bool update_game,
 -                             bool has_game, DisplayPanel &panel, const std::function<void()> &overlay) { @autoreleasepool {
-+                             bool has_game, DisplayPanel &panel, const std::function<void()> &overlay, bool interpolated) { @autoreleasepool {
++                             bool has_game, DisplayPanel &panel, const std::function<void()> &overlay, MotionPresentation motion) { @autoreleasepool {
      auto &s = *impl_;
      if (!s.queue || !s.window) { s.error = "Metal presenter is not initialized"; return false; }
 +#if TARGET_OS_IOS
@@ -544,7 +565,7 @@
 +        s.rates->reset();
 +    }
 +#else
-+    (void)interpolated;
++    (void)motion;
 +#endif
 +    if (!can_submit_gpu_work()) return true;
      if (!s.retire(false)) return false;
@@ -555,7 +576,7 @@
      id<CAMetalDrawable> drawable = nil;
      int pixel_w = 0, pixel_h = 0;
      if (!SDL_GetWindowSizeInPixels(s.window,&pixel_w,&pixel_h)) {
-@@ -168,26 +326,71 @@
+@@ -168,26 +334,71 @@
          ui_pass.colorAttachments[0].texture = drawable.texture;
          ui_pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
          ui_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -634,7 +655,7 @@
                      s.error = s.crt.error(); return false;
                  }
              } else if (!s.present_plain(command,target,viewport,settings.linear_filter)) return false;
-@@ -201,19 +404,43 @@
+@@ -201,19 +412,43 @@
          if (!panel.render_metal((__bridge void *)command,(__bridge void *)encoder)) {
              [encoder endEncoding]; s.error = panel.error(); return false;
          }
@@ -651,7 +672,7 @@
 +                generation = rates->generation;
 +            }
 +            [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-+                rates->record(generation,shown.presentedTime,interpolated);
++                rates->record(generation,shown.presentedTime,motion);
 +            }];
 +        }
 +#endif
@@ -787,7 +808,7 @@
      }
 --- /dev/null
 +++ b/src/app/rally_motion/arcade_motion.hpp
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,191 @@
 +/*
 +BSD 3-Clause License
 +
@@ -916,7 +937,13 @@
 +            // approximation), only when most of the display list matched.
 +            if(!camera && n>=8 && n*4>=next->objects.size()*3)
 +                camera=motion::camera_shift(a,b,.35f);
-+            if(n<3 || n<next->objects.size()/2) status_=TooFewMatches;
++            // Culling and display-list insertions can replace many draw
++            // commands between otherwise continuous frames. Accept sparse
++            // overlap only with numerous anchors and tight camera consensus.
++            const bool dense = n >= 3 && n >= next->objects.size()/2;
++            const bool sparse = n >= 24 && n*8 >= std::max(current_->objects.size(),next->objects.size())
++                && camera.has_value();
++            if(!dense && !sparse) status_=TooFewMatches;
 +            else {
 +                // A turn can give distant objects different apparent
 +                // translations even when the scene remains continuous.
@@ -1698,13 +1725,15 @@
              const Uint64 presentation_start=audio_diagnostics?SDL_GetTicksNS():0;
              if(show_display_controls && new_frame) {display.set_open(true);show_display_controls=false;}
              display.set_touch_interface(touch.visible);
-@@ -606,8 +755,29 @@
+@@ -606,8 +755,38 @@
  #ifdef SEGARALLY_NATIVE_METAL
              if(native_metal) {
                  if(new_frame) ++displayed;
 -                if(!native_metal->render(machine->video(),display_settings,new_frame,displayed!=0,display,overlay))
 -                    throw std::runtime_error(native_metal->error());
-+                bool update_game = new_frame, interpolated = false;
++                using MotionPresentation = app::native::MetalPresenter::MotionPresentation;
++                bool update_game = new_frame;
++                auto motion_result = MotionPresentation::Inactive;
 +#ifdef SEGARALLY_IOS_MOTION
 +                // A render override lives only while the GPU packs this frame.
 +                std::optional<std::vector<rt::GeoPoly>> blended;
@@ -1714,15 +1743,22 @@
 +                        next_motion_output += ((now - next_motion_output) / output_period) * output_period;
 +                    const auto sample = std::clamp(next_motion_output,source_start,source_end);
 +                    const float phase = float(sample-source_start) / float(source_end-source_start);
-+                    if (phase < 1.f) blended = motion.picture(*motion_geo,phase);
++                    if (phase < 1.f) {
++                        blended = motion.picture(*motion_geo,phase);
++                        motion_result = blended ? MotionPresentation::Interpolated : MotionPresentation::PairRejected;
++                        if (blended && blended->empty()) {
++                            blended.reset();
++                            motion_result = MotionPresentation::Empty;
++                        }
++                    } else {
++                        motion_result = MotionPresentation::Late;
++                    }
 +                    next_motion_output += output_period;
-+                    if (blended && blended->empty()) blended.reset();
 +                    update_game = true;
 +                }
-+                interpolated = blended.has_value();
 +                machine->video().set_render_polys(blended ? &*blended : nullptr);
 +#endif
-+                const bool rendered = native_metal->render(machine->video(),display_settings,update_game,displayed!=0,display,overlay,interpolated);
++                const bool rendered = native_metal->render(machine->video(),display_settings,update_game,displayed!=0,display,overlay,motion_result);
 +#ifdef SEGARALLY_IOS_MOTION
 +                machine->video().set_render_polys(nullptr);
 +#endif
@@ -1730,7 +1766,7 @@
              } else
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
-@@ -683,7 +853,11 @@
+@@ -683,7 +862,11 @@
                  if(!stopped)terminal_kind=(frame_limit&&displayed>=frame_limit)?record::TerminalKind::FrameLimit:record::TerminalKind::InstructionLimit;
  #endif
              }
@@ -1743,7 +1779,7 @@
                  // Pace the host to the machine's exact board time, without changing device clocks.
                  const Uint64 deadline=start+stats.board_time_ns,now=SDL_GetTicksNS();
                  if(audio_diagnostics && now>deadline) max_lateness=std::max(max_lateness,now-deadline);
-@@ -705,6 +879,10 @@
+@@ -705,6 +888,10 @@
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
          if(native_vulkan) native_vulkan->drain();
