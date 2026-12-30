@@ -4,7 +4,10 @@ import json
 import os
 import re
 import sys
+from contextlib import contextmanager
+from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 from probe_private_release import BASE, REPO, request
@@ -18,10 +21,44 @@ IPA_NAME = "SegaRallyNative-unsigned.ipa"
 MAX_IPA = 128 * 1024**2
 
 
+class RouteFailure(RuntimeError):
+    def __init__(self, category, status=None, stage=None):
+        self.category, self.status, self.stage = category, status, stage
+
+    def diagnostic(self):
+        return f"{self.stage}: {self.category}" + (f" (HTTP {self.status})" if self.status else "")
+
+
+def http_failure(status, category):
+    return RouteFailure(category, status)
+
+
+@contextmanager
+def stage(name):
+    try:
+        yield
+    except RouteFailure as error:
+        if error.stage is None:
+            error.stage = name
+        raise
+    except HTTPError as error:
+        raise RouteFailure("unexpected HTTP response", error.code, name) from None
+    except (TimeoutError, URLError, HTTPException, ConnectionError) as error:
+        reason = getattr(error, "reason", error)
+        category = "network timeout" if isinstance(reason, TimeoutError) else "network transport failure"
+        raise RouteFailure(category, stage=name) from None
+    except json.JSONDecodeError:
+        raise RouteFailure("invalid GitHub metadata JSON", stage=name) from None
+    except OSError:
+        raise RouteFailure("local I/O failure", stage=name) from None
+    except Exception:
+        raise RouteFailure("metadata or integrity check failed", stage=name) from None
+
+
 def strict_denial(reply):
     status, _, location = reply
     if status != 404 or location:
-        raise RuntimeError("Anonymous request did not return an unredirected 404")
+        raise http_failure(status, "anonymous unredirected 404 required")
 
 
 def json_call(url, token, *, method="GET", value=None, expect=200):
@@ -29,7 +66,7 @@ def json_call(url, token, *, method="GET", value=None, expect=200):
                               data=None if value is None else json.dumps(value).encode(),
                               mime=None if value is None else "application/json")
     if status != expect:
-        raise RuntimeError(f"Repository API response {status}")
+        raise http_failure(status, "unexpected GitHub API response")
     return json.loads(body) if body else None
 
 
@@ -50,7 +87,7 @@ def read_asset(url, token, max_bytes):
             location = exc.headers.get("Location", "")
             parts = urlsplit(location)
             if exc.code not in (302, 307) or parts.scheme != "https" or parts.netloc != "release-assets.githubusercontent.com" or parts.fragment:
-                raise RuntimeError(f"Unexpected authenticated asset response {exc.code}") from None
+                raise http_failure(exc.code, "unexpected authenticated download response") from None
         # The signed object URL is never logged and receives no credential.
         response = opener.open(location, timeout=45)
     with response:
@@ -121,78 +158,129 @@ def main():
         raise RuntimeError("Wrong workflow repository")
     if any(os.environ.get(var) != "ajellia81-cmd" for var in ("GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR")):
         raise RuntimeError("Owner invocation required")
-    private_repo(token)
+    with stage("private repository"):
+        private_repo(token)
     phase, release_id, file = sys.argv[1:]
     path = Path(file)
     if phase == "fetch":
-        url = input_draft(token, release_id)
-        data = read_asset(url, token, INPUT_SIZE)
-        if len(data) != INPUT_SIZE or hashlib.sha256(data).hexdigest() != INPUT_SHA:
-            raise RuntimeError("Revision B archive identity mismatch")
-        with path.open("xb") as output:
-            output.write(data)
+        with stage("input draft"):
+            url = input_draft(token, release_id)
+        with stage("input read and integrity"):
+            data = read_asset(url, token, INPUT_SIZE)
+            if len(data) != INPUT_SIZE or hashlib.sha256(data).hexdigest() != INPUT_SHA:
+                raise RuntimeError("Revision B archive identity mismatch")
+            with path.open("xb") as output:
+                output.write(data)
         print("One authorized Revision B input verified.")
     elif phase == "deliver":
-        input_url = input_draft(token, release_id)
-        if path.name != IPA_NAME or not 0 < path.stat().st_size <= MAX_IPA:
+        with stage("input recheck"):
+            input_url = input_draft(token, release_id)
+        deliver(path, token, input_url)
+
+    else:
+        raise RuntimeError("Unsupported operation")
+
+
+def deliver(path, token, input_url, *, synthetic=False):
+    name = "synthetic-transport.bin" if synthetic else IPA_NAME
+    if synthetic != (input_url is None):
+        raise RouteFailure("invalid input scope", stage="local IPA")
+    with stage("local IPA"):
+        if path.name != name or not 0 < path.stat().st_size <= MAX_IPA:
             raise RuntimeError("Unexpected IPA output")
         data = path.read_bytes()
-        tag = f"rally-native-owner-{os.environ['GITHUB_RUN_ID']}"
-        if not re.fullmatch(r"rally-native-owner-[0-9]+", tag):
+        prefix = "rally-synthetic-delivery" if synthetic else "rally-native-owner"
+        tag = f"{prefix}-{os.environ['GITHUB_RUN_ID']}"
+        if not re.fullmatch(rf"{prefix}-[0-9]+", tag):
             raise RuntimeError("Invalid run identity")
+    with stage("create result draft"):
         result = json_call(BASE + "/releases", token, method="POST",
-                           value={"tag_name": tag, "name": "Sega Rally Native private IPA", "draft": True},
+                           value={"tag_name": tag, "name": "Synthetic delivery check" if synthetic else "Sega Rally Native private IPA", "draft": True},
                            expect=201)
         rid = result.get("id")
         if type(rid) is not int or rid <= 0:
-            raise RuntimeError("Unexpected result draft")
-        draft = BASE + f"/releases/{rid}"
-        output_url = None
-        delivered = False
-        try:
+            raise RuntimeError("Unexpected result draft ID")
+    draft = BASE + f"/releases/{rid}"
+    output_url = None
+    delivered = False
+    try:
+        with stage("verify result draft"):
             strict_denial(request(draft))
             upload = f"https://uploads.github.com/repos/{REPO}/releases/{rid}/assets"
             slug = check_draft(result, rid, tag)
             if result.get("upload_url") != upload + "{?name,label}":
                 raise RuntimeError("Invalid result upload route")
-            status, returned, _ = request(upload + "?name=" + IPA_NAME, method="POST", token=token,
+        with stage("upload IPA"):
+            # Never replay a POST when its outcome is unknown.
+            status, returned, _ = request(upload + "?name=" + name, method="POST", token=token,
                                           data=data, mime="application/octet-stream")
             if status != 201:
-                raise RuntimeError(f"Result upload response {status}")
+                raise http_failure(status, "unexpected upload response")
             asset = json.loads(returned)
             output_url = asset_url(asset)
+        with stage("verify result asset metadata"):
             digest = hashlib.sha256(data).hexdigest()
-            if (asset.get("name") != IPA_NAME or asset.get("size") != len(data)
+            if (asset.get("name") != name or asset.get("size") != len(data)
                     or asset.get("digest") != "sha256:" + digest or asset.get("state") != "uploaded"):
                 raise RuntimeError("Unexpected result asset metadata")
-            browser_asset(asset, slug, IPA_NAME)
+            browser_asset(asset, slug, name)
+        with stage("read back IPA"):
             received = read_asset(output_url, token, MAX_IPA)
+            if len(received) != len(data) or hashlib.sha256(received).hexdigest() != digest:
+                raise RuntimeError("Private result bytes differ")
+        with stage("recheck result draft"):
             final = json_call(draft, token)
             check_draft(final, rid, tag, slug)
             final_assets = final.get("assets", [])
-            if (len(received) != len(data) or hashlib.sha256(received).hexdigest() != digest
-                    or len(final_assets) != 1 or asset_url(final_assets[0]) != output_url
+            if (len(final_assets) != 1 or asset_url(final_assets[0]) != output_url
                     or final_assets[0].get("digest") != "sha256:" + digest):
                 raise RuntimeError("Private result verification failed")
-            delivered = True
+        if synthetic:
+            with stage("remove synthetic result"):
+                json_call(output_url, token, method="DELETE", expect=204)
+                output_url = None
+                json_call(draft, token, method="DELETE", expect=204)
+                if request(asset_url(asset), token=token)[0] not in (404, 410) or request(draft, token=token)[0] not in (404, 410):
+                    raise RuntimeError("Synthetic deletion could not be verified")
+            print("Synthetic delivery verified and removed.")
+            return
+        delivered = True
+        with stage("remove single-use input"):
             json_call(input_url, token, method="DELETE", expect=204)
             if request(input_url, token=token)[0] not in (404, 410):
                 raise RuntimeError("Input deletion could not be verified")
-            print("Private IPA receipt verified. Single-use input removed.")
-        finally:
-            if not delivered:
-                try:
+        print("Private IPA receipt verified. Single-use input removed.")
+    except RouteFailure as primary:
+        if not delivered:
+            try:
+                with stage("remove failed result draft"):
+                    # If the upload's outcome was unknown, enumerate only
+                    # this new draft to find any asset the server committed.
+                    if output_url is None:
+                        metadata = json_call(draft, token)
+                        if metadata.get("id") != rid or metadata.get("tag_name") != tag or metadata.get("draft") is not True:
+                            raise RuntimeError("Cannot establish draft ownership for cleanup")
+                        assets = metadata.get("assets", [])
+                        if len(assets) > 1 or any(a.get("name") != name for a in assets):
+                            raise RuntimeError("Unexpected assets in failed draft")
+                        if assets:
+                            output_url = asset_url(assets[0])
                     if output_url:
                         json_call(output_url, token, method="DELETE", expect=204)
-                finally:
                     json_call(draft, token, method="DELETE", expect=204)
-    else:
-        raise RuntimeError("Unsupported operation")
+                    for resource in (output_url, draft):
+                        if resource and request(resource, token=token)[0] not in (404, 410):
+                            raise RuntimeError("Failed result cleanup could not be verified")
+            except RouteFailure as cleanup:
+                print("Private transfer cleanup: " + cleanup.diagnostic(), file=sys.stderr)
+        raise primary
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     try:
         main()
+    except RouteFailure as failure:
+        sys.exit("Private transfer stopped: " + failure.diagnostic())
     except Exception:
-        sys.exit("Private transfer stopped. Check the dedicated input or output draft in the owner account.")
+        sys.exit("Private transfer stopped: invalid invocation or unexpected local failure.")
