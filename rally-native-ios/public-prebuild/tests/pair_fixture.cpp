@@ -71,5 +71,22 @@ int main(){
     m.clear();
     m.push(1,snapshot(0)); m.push(2,snapshot(0));
     assert(!m.picture(*geo,.3)); // no falsely counted interpolated redraw
+    const auto sparse_scene=[](unsigned replacement,float shift) {
+        auto scene=std::make_unique<rt::Geo::MotionSnapshot>();
+        scene->words[0]=0x0fu<<23;
+        for(unsigned i=0;i<160;++i)
+            scene->objects.push_back({i+1,1,0,0,i<28 ? i : i+replacement,1,0,
+                {1,0,0,0,1,0,0,0,1,shift,0,0}});
+        return scene;
+    };
+    m.clear();
+    m.push(1,sparse_scene(0,0)); m.push(2,sparse_scene(1000,2));
+    assert(state()==M::Ready && m.picture(*geo,.5));
+    m.push(3,sparse_scene(2000,22));
+    assert(state()==M::CameraJump && !m.picture(*geo,.5));
+    auto scattered=sparse_scene(3000,22);
+    for(unsigned i=0;i<28;++i) scattered->objects[i].matrix[9]+=.5f*i;
+    m.push(4,std::move(scattered));
+    assert(state()==M::TooFewMatches && !m.picture(*geo,.5));
     std::puts("Pairing: continuity, cut, skipped tick, reset, relocation and status passed");
 }
