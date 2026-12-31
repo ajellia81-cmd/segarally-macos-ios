@@ -118,7 +118,7 @@
  #include <cstdio>
  #include <cstdlib>
  #include <exception>
-@@ -13,6 +16,146 @@
+@@ -13,6 +16,147 @@
  #include <unistd.h>
  
  extern int segarally_host_main(int argc, char **argv);
@@ -155,7 +155,7 @@
 +            const uint64_t now = SDL_GetTicksNS();
 +            if (!feedback.collision && feedback.milliseconds && now < collisionUntilNs) return;
 +
-+            const float impactStrength = feedback.strength < .45f ? .5f : std::max(.85f, feedback.strength);
++            constexpr float impactStrength = 1.f;
 +            NSError *error = nil;
 +            if ([CHHapticEngine capabilitiesForHardware].supportsHaptics) {
 +                if (!engine) {
@@ -181,7 +181,8 @@
 +                if (engine && !engineRunning) engineRunning = [engine startAndReturnError:&error];
 +                if (engineRunning && feedback.milliseconds) {
 +                    auto *tailIntensity = [[CHHapticEventParameter alloc]
-+                        initWithParameterID:CHHapticEventParameterIDHapticIntensity value:feedback.strength];
++                        initWithParameterID:CHHapticEventParameterIDHapticIntensity
++                        value:feedback.collision ? impactStrength : feedback.strength];
 +                    auto *tail = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
 +                        parameters:@[tailIntensity] relativeTime:0 duration:double(feedback.milliseconds) / 1000.0];
 +                    NSArray<CHHapticEvent *> *events = @[tail];
@@ -204,7 +205,7 @@
 +                            player = next;
 +                            if (feedback.collision) {
 +                                collisionUntilNs = SDL_GetTicksNS() + uint64_t(feedback.milliseconds) * 1'000'000;
-+                                if (diagnostics) fputs("Haptic playback collision: Core Haptics accepted\n", stderr);
++                                if (diagnostics) fputs("Haptic playback collision: Core Haptics accepted, intensity=1.000\n", stderr);
 +                            }
 +                            return;
 +                        }
@@ -265,7 +266,7 @@
  
  static int app_main(int argc, char **argv)
  {
-@@ -27,6 +170,24 @@
+@@ -27,6 +171,24 @@
              return 1;
          }
          [work setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
@@ -290,7 +291,7 @@
          NSString *assets = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"assets"];
          setenv("SEGARALLY_DATA_DIR", assets.fileSystemRepresentation, 1);
          setenv("SEGARALLY_SAVE_DIR", work.path.fileSystemRepresentation, 1);
-@@ -57,19 +218,12 @@
+@@ -57,19 +219,12 @@
  
  int main(int argc, char **argv)
  {
@@ -404,7 +405,7 @@
  std::string describe(NSError *error) {
      return error ? std::string(error.localizedDescription.UTF8String) : "unknown Metal error";
  }
-@@ -26,6 +66,73 @@
+@@ -26,6 +66,79 @@
      SDL_Window *window = nullptr;
      SDL_MetalView view = nullptr;
      CAMetalLayer *layer = nil;
@@ -417,22 +418,26 @@
 +        unsigned frames = 0;
 +        std::array<unsigned, 5> motion_counts{};
 +        std::array<double, 5> motion_rates{};
++        // CPU time spent waiting for GPU capacity/drawable and encoding.
++        std::array<double, 3> peaks_ms{}, last_peaks_ms{};
 +        uint64_t sample = 0;
 +        void reset() {
 +            std::lock_guard lock(mutex);
 +            ++generation; first = last = output_rate = blend_rate = 0;
-+            frames = 0; motion_counts = {}; motion_rates = {};
++            frames = 0; motion_counts = {}; motion_rates = {}; peaks_ms = {}; last_peaks_ms = {};
 +        }
-+        void record(uint64_t expected, double now, MotionPresentation motion) {
++        void record(uint64_t expected, double now, MotionPresentation motion, const std::array<double, 3>& cpu_ms) {
 +            std::lock_guard lock(mutex);
 +            if (generation != expected || now <= 0 || now <= last) return;
 +            last = now;
 +            if (!first) { first = now; return; }
++            for (size_t i = 0; i < cpu_ms.size(); ++i) peaks_ms[i] = std::max(peaks_ms[i],cpu_ms[i]);
 +            ++frames; ++motion_counts[static_cast<unsigned>(motion)];
 +            if (const double seconds = now - first; seconds >= 1.0) {
 +                output_rate = frames / seconds;
 +                for (size_t i = 0; i < motion_counts.size(); ++i) motion_rates[i] = motion_counts[i] / seconds;
 +                blend_rate = motion_rates[static_cast<unsigned>(MotionPresentation::Interpolated)];
++                last_peaks_ms = peaks_ms; peaks_ms = {};
 +                ++sample;
 +                first = now; frames = 0; motion_counts = {};
 +            }
@@ -452,11 +457,12 @@
 +        uint64_t sample;
 +        double time, output;
 +        std::array<double, 5> motion_rates;
++        std::array<double, 3> peaks_ms;
 +        {
 +            std::lock_guard lock(rates->mutex);
 +            sample = rates->sample;
 +            if (sample == fps_sample_written || rates->output_rate <= 0) return;
-+            time = rates->last; output = rates->output_rate; motion_rates = rates->motion_rates;
++            time = rates->last; output = rates->output_rate; motion_rates = rates->motion_rates; peaks_ms = rates->last_peaks_ms;
 +        }
 +        fps_sample_written = sample;
 +        if (!fps_log_attempted) {
@@ -464,12 +470,13 @@
 +            if (const char *path = std::getenv("SEGARALLY_FPS_LOG")) {
 +                fps_log.open(path,std::ios::out | std::ios::trunc);
 +                fps_log.imbue(std::locale::classic());
-+                if (fps_log) fps_log << "metal_presented_seconds,output_fps,interpolated_fps,inactive_fps,pair_rejected_fps,late_fps,empty_replay_fps\n";
++                if (fps_log) fps_log << "metal_presented_seconds,output_fps,interpolated_fps,inactive_fps,pair_rejected_fps,late_fps,empty_replay_fps,max_queue_wait_ms,max_drawable_wait_ms,max_encode_ms\n";
 +            }
 +        }
 +        if (!fps_log) return;
 +        fps_log << std::fixed << time << ',' << output;
 +        for (const auto rate : motion_rates) fps_log << ',' << rate;
++        for (const auto ms : peaks_ms) fps_log << ',' << ms;
 +        fps_log << '\n';
 +        fps_log.flush();
 +        ++fps_rows;
@@ -478,7 +485,7 @@
      id<MTLDevice> device = nil;
      id<MTLCommandQueue> queue = nil;
      id<MTLTexture> screen = nil;
-@@ -35,6 +142,21 @@
+@@ -35,6 +148,21 @@
      MetalModel2 model2;
      MetalCrt crt;
      bool screen_ready = false, accurate_textures = false;
@@ -500,7 +507,7 @@
      Stats counts;
      std::string error;
  
-@@ -46,7 +168,14 @@
+@@ -46,7 +174,14 @@
                  command.status != MTLCommandBufferStatusError) break;
              [command waitUntilCompleted];
              if (command.status != MTLCommandBufferStatusCompleted) {
@@ -516,7 +523,7 @@
              }
              pending.pop_front();
          }
-@@ -113,9 +242,31 @@
+@@ -113,9 +248,31 @@
  const std::string &MetalPresenter::error() const { return impl_->error; }
  MetalPresenter::Stats MetalPresenter::stats() const { return impl_->counts; }
  void *MetalPresenter::metal_device() const { return (__bridge void *)impl_->device; }
@@ -548,7 +555,7 @@
      s.model2.shutdown(); s.crt.shutdown(); s.plain = nil; s.nearest = s.linear = nil; s.screen = nil;
      s.queue = nil; s.layer = nil; s.device = nil;
      if (s.view) SDL_Metal_DestroyView(s.view);
-@@ -137,21 +288,40 @@
+@@ -137,21 +294,49 @@
  #endif
      s.layer.maximumDrawableCount = 3;
      s.queue = [s.device newCommandQueue];
@@ -587,15 +594,33 @@
 +    (void)motion;
 +#endif
 +    if (!can_submit_gpu_work(s.window)) return true;
++#if TARGET_OS_IOS
++    const auto queue_start = s.measuring ? SDL_GetTicksNS() : 0;
++#endif
      if (!s.retire(false)) return false;
++#if TARGET_OS_IOS
++    const auto queue_wait = s.measuring ? SDL_GetTicksNS()-queue_start : 0;
++#endif
 +    if (!can_submit_gpu_work(s.window)) return true;
 +#if TARGET_OS_IOS
 +    if (s.measuring) s.write_fps_sample();
 +#endif
++#if TARGET_OS_IOS
++    const auto drawable_start = s.measuring ? SDL_GetTicksNS() : 0;
++#endif
      id<CAMetalDrawable> drawable = nil;
      int pixel_w = 0, pixel_h = 0;
      if (!SDL_GetWindowSizeInPixels(s.window,&pixel_w,&pixel_h)) {
-@@ -168,26 +338,71 @@
+@@ -162,32 +347,80 @@
+         s.layer.drawableSize = CGSizeMake(pixel_w,pixel_h);
+         drawable = [s.layer nextDrawable];
+     }
++#if TARGET_OS_IOS
++    const auto encode_start = s.measuring ? SDL_GetTicksNS() : 0;
++#endif
+     MTLRenderPassDescriptor *ui_pass = nil;
+     if (drawable) {
+         ui_pass = [MTLRenderPassDescriptor renderPassDescriptor];
          ui_pass.colorAttachments[0].texture = drawable.texture;
          ui_pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
          ui_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -674,7 +699,7 @@
                      s.error = s.crt.error(); return false;
                  }
              } else if (!s.present_plain(command,target,viewport,settings.linear_filter)) return false;
-@@ -201,19 +416,43 @@
+@@ -201,19 +434,45 @@
          if (!panel.render_metal((__bridge void *)command,(__bridge void *)encoder)) {
              [encoder endEncoding]; s.error = panel.error(); return false;
          }
@@ -690,8 +715,10 @@
 +                std::lock_guard lock(rates->mutex);
 +                generation = rates->generation;
 +            }
++            const std::array<double,3> cpu_ms{queue_wait/1e6, (encode_start-drawable_start)/1e6,
++                (SDL_GetTicksNS()-encode_start)/1e6};
 +            [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-+                rates->record(generation,shown.presentedTime,motion);
++                rates->record(generation,shown.presentedTime,motion,cpu_ms);
 +            }];
 +        }
 +#endif
@@ -747,7 +774,23 @@
  #include <cstring>
  
  namespace app::native {
-@@ -57,7 +59,21 @@
+@@ -47,6 +49,15 @@
+     id<MTLDepthStencilState> depth_test = nil, no_depth = nil;
+     id<MTLSamplerState> sampler = nil;
+     MTLPixelFormat format = MTLPixelFormatInvalid;
++    struct FrameResources {
++        id<MTLCommandBuffer> command = nil;
++        id<MTLBuffer> texram = nil, luma = nil, xlat = nil, tilepix = nil, tiledata = nil;
++        id<MTLBuffer> edges = nil, vertices = nil;
++        id<MTLTexture> depth = nil, foreground = nil;
++    };
++    // The presenter keeps at most two command buffers in flight. Never
++    // overwrite shared uploads while Metal can still read them.
++    std::array<FrameResources, 3> uploads;
+     Model2Frame frame;
+     const std::array<uint8_t,256> gamma = model2_resources::make_gamma();
+     std::string error;
+@@ -57,7 +68,21 @@
          // source is the existing generated array, never rewritten for Metal.
          auto vs = [device newLibraryWithSource:@(vertex) options:nil error:&failure];
          if (!vs) { error = "Metal Model2 vertex library: " + describe(failure); return nil; }
@@ -770,7 +813,15 @@
          if (!fs) { error = "Metal Model2 fragment library: " + describe(failure); return nil; }
          auto *desc = [MTLRenderPipelineDescriptor new];
          desc.vertexFunction = [vs newFunctionWithName:@"main0"];
-@@ -111,19 +127,23 @@
+@@ -79,6 +104,7 @@
+     auto &s = *impl_;
+     s.polygon = s.back = s.front = s.quad = nil;
+     s.depth_test = s.no_depth = nil;
++    s.uploads = {};
+     s.sampler = nil; s.device = nil; s.format = MTLPixelFormatInvalid;
+ }
+ bool MetalModel2::init(id<MTLDevice> device, MTLPixelFormat format) {
+@@ -111,34 +137,54 @@
  }
  
  bool MetalModel2::encode(id<MTLCommandBuffer> command, id<MTLTexture> target, int w, int h,
@@ -795,8 +846,77 @@
 +    const float logical_per_pixel[2] = {float(w*scale)/float(raster_w),float(h*scale)/float(raster_h)};
      s.frame.build(video, w, h, scale);
      using namespace model2_resources;
-     auto buffer = [&](size_t size) { return [s.device newBufferWithLength:size options:MTLResourceStorageModeShared]; };
-@@ -176,10 +196,11 @@
+-    auto buffer = [&](size_t size) { return [s.device newBufferWithLength:size options:MTLResourceStorageModeShared]; };
+-    auto texram = buffer(texram_bytes), luma = buffer(luma_bytes), xlat = buffer(xlat_entries * 4);
+-    auto tilepix = buffer(tilepix_bytes), tiledata = buffer(tiledata_words * 4);
+-    auto edges = buffer(std::max(sizeof(Model2Frame::PolyEdge), s.frame.edges().size() * sizeof(Model2Frame::PolyEdge)));
+-    auto vertices = buffer(std::max(sizeof(Model2Frame::PolyVertex), s.frame.vertices().size() * sizeof(Model2Frame::PolyVertex)));
++    auto slot = std::find_if(s.uploads.begin(),s.uploads.end(),[](const Impl::FrameResources &item) {
++        return !item.command || item.command.status >= MTLCommandBufferStatusCompleted;
++    });
++    // Keep encode usable even when a caller has more buffers in flight.
++    Impl::FrameResources temporary;
++    auto &upload = slot == s.uploads.end() ? temporary : *slot;
++    auto buffer = [&](id<MTLBuffer> existing, size_t size) {
++        if (existing && existing.length >= size) return existing;
++        return [s.device newBufferWithLength:size options:MTLResourceStorageModeShared];
++    };
++    auto texram = upload.texram = buffer(upload.texram,texram_bytes);
++    auto luma = upload.luma = buffer(upload.luma,luma_bytes);
++    auto xlat = upload.xlat = buffer(upload.xlat,xlat_entries * 4);
++    auto tilepix = upload.tilepix = buffer(upload.tilepix,tilepix_bytes);
++    auto tiledata = upload.tiledata = buffer(upload.tiledata,tiledata_words * 4);
++    const auto edge_bytes = s.frame.edges().size() * sizeof(Model2Frame::PolyEdge);
++    auto edges = upload.edges = buffer(upload.edges,std::max(sizeof(Model2Frame::PolyEdge),edge_bytes));
++    auto vertices = upload.vertices = buffer(upload.vertices,
++        std::max(sizeof(Model2Frame::PolyVertex),s.frame.vertices().size() * sizeof(Model2Frame::PolyVertex)));
+     const float fw = float(w), fh = float(h);
+     const QuadVertex quad[6] = {{0,0,0,0},{fw,0,1,0},{0,fh,0,1},{fw,0,1,0},{fw,fh,1,1},{0,fh,0,1}};
+-    auto qbuf = [s.device newBufferWithBytes:quad length:sizeof quad options:MTLResourceStorageModeShared];
+-    auto *depth_desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth16Unorm
+-        width:target.width height:target.height mipmapped:NO];
+-    depth_desc.storageMode = MTLStorageModePrivate; depth_desc.usage = MTLTextureUsageRenderTarget;
+-    auto depth = [s.device newTextureWithDescriptor:depth_desc];
+-    if (!texram || !luma || !xlat || !tilepix || !tiledata || !edges || !vertices || !qbuf || !depth) {
++    if (!upload.depth || upload.depth.width != target.width || upload.depth.height != target.height) {
++        auto *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth16Unorm
++            width:target.width height:target.height mipmapped:NO];
++        desc.storageMode = MTLStorageModePrivate; desc.usage = MTLTextureUsageRenderTarget;
++        upload.depth = [s.device newTextureWithDescriptor:desc];
++    }
++    auto depth = upload.depth;
++    if (!texram || !luma || !xlat || !tilepix || !tiledata || !edges || !vertices || !depth) {
+         s.error = "Metal Model2: frame resource allocation failed"; return false;
+     }
+     std::memcpy(texram.contents, mem.tex0, sheet_words * 4);
+@@ -148,7 +194,7 @@
+     for (unsigned layer = 0; layer < 4; ++layer)
+         pack_tile_rows(video, layer, 0, 512, static_cast<uint16_t *>(tilepix.contents) + layer * 512 * 512);
+     pack_tile_data(video, scale, static_cast<uint32_t *>(tiledata.contents));
+-    std::memset(edges.contents, 0, edges.length);
++    if (!edge_bytes) std::memset(edges.contents, 0, sizeof(Model2Frame::PolyEdge));
+     if (!s.frame.edges().empty()) std::memcpy(edges.contents, s.frame.edges().data(), s.frame.edges().size() * sizeof(Model2Frame::PolyEdge));
+     if (!s.frame.vertices().empty()) std::memcpy(vertices.contents, s.frame.vertices().data(), s.frame.vertices().size() * sizeof(Model2Frame::PolyVertex));
+     id<MTLTexture> front = nil;
+@@ -156,10 +202,13 @@
+         if (video.foreground_layer().size() != size_t(w) * size_t(h)) {
+             s.error = "Metal Model2: incomplete CPU foreground"; return false;
+         }
+-        auto *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+-            width:NSUInteger(w) height:NSUInteger(h) mipmapped:NO];
+-        desc.storageMode = MTLStorageModeShared; desc.usage = MTLTextureUsageShaderRead;
+-        front = [s.device newTextureWithDescriptor:desc];
++        if (!upload.foreground || upload.foreground.width != NSUInteger(w) || upload.foreground.height != NSUInteger(h)) {
++            auto *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                width:NSUInteger(w) height:NSUInteger(h) mipmapped:NO];
++            desc.storageMode = MTLStorageModeShared; desc.usage = MTLTextureUsageShaderRead;
++            upload.foreground = [s.device newTextureWithDescriptor:desc];
++        }
++        front = upload.foreground;
+         if (!front) { s.error = "Metal Model2: foreground allocation failed"; return false; }
+         [front replaceRegion:MTLRegionMake2D(0,0,NSUInteger(w),NSUInteger(h)) mipmapLevel:0
+             withBytes:video.foreground_layer().data() bytesPerRow:size_t(w) * 4];
+@@ -176,13 +225,14 @@
      encoder.label = @"Sega Rally Model 2";
      [encoder setCullMode:MTLCullModeNone];
      [encoder setDepthClipMode:MTLDepthClipModeClamp];
@@ -809,8 +929,12 @@
 +    const MTLScissorRect full{0,0,raster_w,raster_h};
      auto draw_quad = [&](id<MTLRenderPipelineState> pipeline) {
          [encoder setRenderPipelineState:pipeline]; [encoder setDepthStencilState:s.no_depth];
-         [encoder setScissorRect:full]; [encoder setVertexBuffer:qbuf offset:0 atIndex:1];
-@@ -199,8 +220,12 @@
+-        [encoder setScissorRect:full]; [encoder setVertexBuffer:qbuf offset:0 atIndex:1];
++        [encoder setScissorRect:full]; [encoder setVertexBytes:quad length:sizeof quad atIndex:1];
+         if (pipeline == s.quad) {
+             [encoder setFragmentTexture:front atIndex:0]; [encoder setFragmentSamplerState:s.sampler atIndex:0];
+         } else {
+@@ -199,12 +249,18 @@
          for (const auto &batch : s.frame.batches()) {
              if (!batch.count) continue;
              const auto &clip = batch.clip;
@@ -825,6 +949,13 @@
              [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:batch.first vertexCount:batch.count];
          }
      }
+     draw_quad(video.cpu_front() ? s.quad : s.front);
+-    [encoder endEncoding]; s.error.clear(); return true;
++    [encoder endEncoding];
++    if (slot != s.uploads.end()) upload.command = command;
++    s.error.clear(); return true;
+ }
+ } // namespace app::native
 --- /dev/null
 +++ b/src/app/rally_motion/arcade_motion.hpp
 @@ -0,0 +1,193 @@
