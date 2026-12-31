@@ -118,7 +118,7 @@
  #include <cstdio>
  #include <cstdlib>
  #include <exception>
-@@ -13,6 +16,147 @@
+@@ -13,6 +16,156 @@
  #include <unistd.h>
  
  extern int segarally_host_main(int argc, char **argv);
@@ -147,13 +147,19 @@
 +            static UIImpactFeedbackGenerator *roadFallback;
 +            static UIImpactFeedbackGenerator *collisionFallback;
 +            static uint64_t collisionUntilNs;
++            static bool landingPlaying;
 +            if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
 +                if (feedback.collision && diagnostics)
 +                    fputs("Haptic playback collision: inactive application\n", stderr);
 +                return;
 +            }
 +            const uint64_t now = SDL_GetTicksNS();
-+            if (!feedback.collision && feedback.milliseconds && now < collisionUntilNs) return;
++            if (feedback.milliseconds && now < collisionUntilNs &&
++                (!feedback.collision || (landingPlaying && !feedback.landing))) {
++                if (feedback.collision && diagnostics)
++                    fputs("Haptic playback collision: suppressed during landing\n", stderr);
++                return;
++            }
 +
 +            constexpr float impactStrength = 1.f;
 +            NSError *error = nil;
@@ -184,7 +190,8 @@
 +                        initWithParameterID:CHHapticEventParameterIDHapticIntensity
 +                        value:feedback.collision ? impactStrength : feedback.strength];
 +                    auto *tail = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
-+                        parameters:@[tailIntensity] relativeTime:0 duration:double(feedback.milliseconds) / 1000.0];
++                        parameters:@[tailIntensity] relativeTime:feedback.collision ? 0.015 : 0.0
++                        duration:double(feedback.milliseconds - (feedback.collision ? 15 : 0)) / 1000.0];
 +                    NSArray<CHHapticEvent *> *events = @[tail];
 +                    if (feedback.collision) {
 +                        auto *impactIntensity = [[CHHapticEventParameter alloc]
@@ -204,6 +211,7 @@
 +                        if ([next startAtTime:CHHapticTimeImmediate error:&error]) {
 +                            player = next;
 +                            if (feedback.collision) {
++                                landingPlaying = feedback.landing;
 +                                collisionUntilNs = SDL_GetTicksNS() + uint64_t(feedback.milliseconds) * 1'000'000;
 +                                if (diagnostics) fputs("Haptic playback collision: Core Haptics accepted, intensity=1.000\n", stderr);
 +                            }
@@ -228,6 +236,7 @@
 +                player = nil;
 +                [collisionFallback impactOccurredWithIntensity:impactStrength];
 +                [collisionFallback prepare];
++                landingPlaying = feedback.landing;
 +                collisionUntilNs = SDL_GetTicksNS() + uint64_t(feedback.milliseconds) * 1'000'000;
 +                if (diagnostics) fprintf(stderr, "Haptic playback collision: UIKit fallback, Core Haptics code=%ld\n",
 +                    static_cast<long>(error.code));
@@ -266,7 +275,7 @@
  
  static int app_main(int argc, char **argv)
  {
-@@ -27,6 +171,24 @@
+@@ -27,6 +180,24 @@
              return 1;
          }
          [work setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
@@ -291,7 +300,7 @@
          NSString *assets = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"assets"];
          setenv("SEGARALLY_DATA_DIR", assets.fileSystemRepresentation, 1);
          setenv("SEGARALLY_SAVE_DIR", work.path.fileSystemRepresentation, 1);
-@@ -57,19 +219,12 @@
+@@ -57,19 +228,12 @@
  
  int main(int argc, char **argv)
  {
@@ -1097,7 +1106,7 @@
 +            // With sparse but substantial overlap, coherent turns can
 +            // distribute translation across near and distant landmarks.
 +            if (!camera && sparse) camera=motion::paired_camera_shift(a,b,.35f);
-+            if(!dense && !(sparse && camera)) status_=TooFewMatches;
++            if(!dense && !sparse) status_=TooFewMatches;
 +            else {
 +                // A turn can give distant objects different apparent
 +                // translations even when the scene remains continuous.
@@ -1120,7 +1129,7 @@
 +                if(stable<=n/2) status_=RotationCut;
 +                else if(camera && !std::all_of(camera->begin(),camera->end(),[](float v){return std::abs(v)<=8.f;}))
 +                    status_=CameraJump;
-+                else if(!camera && local<=n/2) status_=NoCameraConsensus;
++                else if(!camera && (dense ? local<=n/2 : local*4<n*3)) status_=NoCameraConsensus;
 +                else {
 +                    bool moving=false;
 +                    for(size_t i=0;i<start_.size();++i) {
@@ -1280,7 +1289,7 @@
 +}
 --- /dev/null
 +++ b/src/app/rally_motion/phone_feedback.hpp
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,61 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -1294,6 +1303,7 @@
 +    float strength = 0;
 +    unsigned milliseconds = 0;
 +    bool collision = false;
++    bool landing = false;
 +};
 +
 +class PhoneFeedback {
@@ -1319,10 +1329,11 @@
 +
 +    // Called with a new player-contact event. Road torque and impact have
 +    // separate pacing, and a road pulse cannot interrupt a playing impact.
-+    void impact(uint64_t now, float strength, unsigned milliseconds) {
++    void impact(uint64_t now, float strength, unsigned milliseconds, bool landing = false) {
 +        if (!milliseconds || !(strength > 0) || !std::isfinite(strength)) return;
-+        if (!impact_.milliseconds || strength > impact_.strength)
-+            impact_ = {std::min(strength, 1.f), milliseconds, true};
++        if (!impact_.milliseconds || (landing && !impact_.landing) ||
++            (landing == impact_.landing && strength > impact_.strength))
++            impact_ = {std::min(strength, 1.f), milliseconds, true, landing};
 +        impact_until_ = now + uint64_t(impact_.milliseconds) * 1'000'000;
 +    }
 +
@@ -1342,7 +1353,7 @@
 +} // namespace app::rally
 --- /dev/null
 +++ b/src/app/rally_motion/player_contact.hpp
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,109 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -1377,7 +1388,12 @@
 +            return 0;
 +        }
 +        // Sample before this tick integrates the suspension response.
-+        const float impact = seen_ground_ && airborne_ >= 2 && std::isfinite(vertical_speed) && vertical_speed < -.025f ? -vertical_speed : 0.f;
++        // The first wheel can touch on a shallow descent after a crest.
++        // Reject brief suspension chatter, but accept a sustained descent.
++        const bool landing = seen_ground_ && std::isfinite(vertical_speed) &&
++            ((airborne_ >= 2 && vertical_speed < -.025f) ||
++             (airborne_ >= 4 && vertical_speed < -.006f));
++        const float impact = landing ? -vertical_speed : 0.f;
 +        seen_ground_ = true;
 +        airborne_ = 0;
 +        return impact;
@@ -1724,7 +1740,7 @@
  #ifdef M2_INSTRUCTION_BOUNDARY_HOOK
          fprintf(stderr,"Exact instruction boundary hook=%d (reference comparison uses outer loop)\n",int(instruction_boundary_hook));
  #endif
-@@ -422,6 +449,41 @@
+@@ -422,6 +449,42 @@
              // must not be mistaken for a machine, renderer or pacing stall.
              max_diagnostic_log=SDL_GetTicksNS()-now;
          };
@@ -1751,7 +1767,8 @@
 +                if (!feedback_active) return;
 +                const float strength = contact_onset.new_impact(contact.kind, frame, contact.strength);
 +                if (strength > 0) {
-+                    feedback.impact(now, strength, contact.milliseconds);
++                    feedback.impact(now, strength, contact.milliseconds,
++                        contact.kind == app::rally::PlayerContact::Kind::Landing);
 +                    if (display_settings.show_fps)
 +                        fprintf(stderr, "Haptic %s frame=%llu board_ns=%llu strength=%.3f duration_ms=%u\n",
 +                            contact.kind == app::rally::PlayerContact::Kind::Wall ? "wall" :
@@ -1766,7 +1783,7 @@
          while(!quit) {
              const Uint64 input_start=audio_diagnostics?SDL_GetTicksNS():0;
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -437,7 +499,11 @@
+@@ -437,7 +500,11 @@
                  // held pedal or the Settings-opening finger into ImGui's mouse.
                  const bool blocked_pointer=touch.blocked_contacts();
                  if(event.type==SDL_EVENT_FINGER_DOWN) {
@@ -1779,7 +1796,7 @@
                          touch.visible=true;
                          touch_consumed=touch.down(event.tfinger.touchID,event.tfinger.fingerID,
                              event.tfinger.x*touch_width,event.tfinger.y*touch_height,
-@@ -464,22 +530,86 @@
+@@ -464,22 +531,86 @@
                          if(display.open()) display.set_open(false);else quit=true;
                      }
                  }
@@ -1867,7 +1884,7 @@
              std::array<bool,app::segarally::action_count> touch_actions{};
              using Action=app::segarally::Action;
              for(const auto &[action,button]:std::array<std::pair<Action,rally::Button>,8>{{
-@@ -492,7 +622,7 @@
+@@ -492,7 +623,7 @@
              const auto before=machine->stats();
              // Display navigation cannot advance replay events or change the
              // remembered shifter while guest execution is paused.
@@ -1876,7 +1893,7 @@
              if(replay && replay->apply(before.frames_rendered,in)) {
                  fprintf(stderr,"Input replay event: frame=%llu instructions=%llu cycles=%llu in0=%02x steer=%02x gas=%02x brake=%02x\n",
                      static_cast<unsigned long long>(before.frames_rendered),static_cast<unsigned long long>(before.instructions),
-@@ -509,10 +639,23 @@
+@@ -509,10 +640,23 @@
                  if(focused && !controls.binding() && touch.steering_active()) in.analog[0]=touch.steering_adc();
                  if(!stopped && !quit) touch.consume();
              } else {controls.sample(touch_actions,false);touch.clear();}
@@ -1903,7 +1920,7 @@
                  const uint64_t completed=machine->stats().instructions;
                  if(instruction_limit && completed>=instruction_limit) {
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -527,6 +670,10 @@
+@@ -527,6 +671,10 @@
  #endif
                  const Uint64 step_start=audio_diagnostics?SDL_GetTicksNS():0;
                  const auto outcome=machine->run_until_frame(budget);
@@ -1914,7 +1931,7 @@
                  if(audio_diagnostics) max_step=std::max(max_step,SDL_GetTicksNS()-step_start);
  #ifdef SEGARALLY_INPUT_RECORDING
                  if(recorded_resume){recorded_resume->after=srally::host_input::Witness::of(machine->stats());recorded_resume->reason=outcome.reason;recorded_result=outcome;}
-@@ -539,7 +686,21 @@
+@@ -539,7 +687,21 @@
                         a.reference_cycles!=b.reference_cycles || a.frames_rendered!=b.frames_rendered)
                          throw std::runtime_error("Native software/GPU machines diverged before presentation");
                  }
@@ -1937,7 +1954,7 @@
                  else if(outcome.reason!=Machine::Reason::Budget) {
                      stopped=true;result=3;audio.clear();
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -571,7 +732,13 @@
+@@ -571,7 +733,13 @@
                          if(producer_at) max_producer_gap=std::max(max_producer_gap,now-producer_at);
                          producer_at=now;
                      }
@@ -1951,7 +1968,7 @@
                      if(audio_diagnostics) max_audio_push=std::max(max_audio_push,SDL_GetTicksNS()-push_start);
                  }
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -596,7 +763,14 @@
+@@ -596,7 +764,14 @@
  #endif
              }
              if(quit && !new_frame) break;
@@ -1967,7 +1984,7 @@
              const Uint64 presentation_start=audio_diagnostics?SDL_GetTicksNS():0;
              if(show_display_controls && new_frame) {display.set_open(true);show_display_controls=false;}
              display.set_touch_interface(touch.visible);
-@@ -606,8 +780,41 @@
+@@ -606,8 +781,41 @@
  #ifdef SEGARALLY_NATIVE_METAL
              if(native_metal) {
                  if(new_frame) ++displayed;
@@ -2011,7 +2028,7 @@
              } else
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
-@@ -683,7 +890,11 @@
+@@ -683,7 +891,11 @@
                  if(!stopped)terminal_kind=(frame_limit&&displayed>=frame_limit)?record::TerminalKind::FrameLimit:record::TerminalKind::InstructionLimit;
  #endif
              }
@@ -2024,7 +2041,7 @@
                  // Pace the host to the machine's exact board time, without changing device clocks.
                  const Uint64 deadline=start+stats.board_time_ns,now=SDL_GetTicksNS();
                  if(audio_diagnostics && now>deadline) max_lateness=std::max(max_lateness,now-deadline);
-@@ -705,6 +916,10 @@
+@@ -705,6 +917,10 @@
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
          if(native_vulkan) native_vulkan->drain();
