@@ -118,7 +118,7 @@
  #include <cstdio>
  #include <cstdlib>
  #include <exception>
-@@ -13,6 +16,145 @@
+@@ -13,6 +16,146 @@
  #include <unistd.h>
  
  extern int segarally_host_main(int argc, char **argv);
@@ -155,6 +155,7 @@
 +            const uint64_t now = SDL_GetTicksNS();
 +            if (!feedback.collision && feedback.milliseconds && now < collisionUntilNs) return;
 +
++            const float impactStrength = feedback.strength < .45f ? .5f : std::max(.85f, feedback.strength);
 +            NSError *error = nil;
 +            if ([CHHapticEngine capabilitiesForHardware].supportsHaptics) {
 +                if (!engine) {
@@ -187,7 +188,7 @@
 +                    if (feedback.collision) {
 +                        auto *impactIntensity = [[CHHapticEventParameter alloc]
 +                            initWithParameterID:CHHapticEventParameterIDHapticIntensity
-+                            value:std::max(.85f, feedback.strength)];
++                            value:impactStrength];
 +                        auto *sharpness = [[CHHapticEventParameter alloc]
 +                            initWithParameterID:CHHapticEventParameterIDHapticSharpness value:1.0f];
 +                        auto *impact = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient
@@ -224,7 +225,7 @@
 +            if (feedback.collision) {
 +                [player stopAtTime:CHHapticTimeImmediate error:nil];
 +                player = nil;
-+                [collisionFallback impactOccurredWithIntensity:std::max(.85f, feedback.strength)];
++                [collisionFallback impactOccurredWithIntensity:impactStrength];
 +                [collisionFallback prepare];
 +                collisionUntilNs = SDL_GetTicksNS() + uint64_t(feedback.milliseconds) * 1'000'000;
 +                if (diagnostics) fprintf(stderr, "Haptic playback collision: UIKit fallback, Core Haptics code=%ld\n",
@@ -264,7 +265,7 @@
  
  static int app_main(int argc, char **argv)
  {
-@@ -27,6 +169,24 @@
+@@ -27,6 +170,24 @@
              return 1;
          }
          [work setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
@@ -289,7 +290,7 @@
          NSString *assets = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"assets"];
          setenv("SEGARALLY_DATA_DIR", assets.fileSystemRepresentation, 1);
          setenv("SEGARALLY_SAVE_DIR", work.path.fileSystemRepresentation, 1);
-@@ -57,19 +217,12 @@
+@@ -57,19 +218,12 @@
  
  int main(int argc, char **argv)
  {
@@ -1208,7 +1209,7 @@
 +} // namespace app::rally
 --- /dev/null
 +++ b/src/app/rally_motion/player_contact.hpp
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,104 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -1219,7 +1220,7 @@
 +namespace app::rally {
 +
 +struct PlayerContact {
-+    enum class Kind { Wall, Car };
++    enum class Kind { Wall, Car, Landing };
 +    Kind kind;
 +    float strength;
 +    unsigned milliseconds;
@@ -1228,24 +1229,60 @@
 +// These program counters and the player pose slot belong to the verified
 +// Sega Rally Revision B layout. The runtime reads the outputs of the guest's
 +// collision responses without writing its program, telemetry or timer.
++class LandingContact {
++public:
++    float sample(uint64_t frame, bool supported, float vertical_speed) {
++        if (seen_ && frame == last_frame_) return 0;
++        if (!seen_ || frame != last_frame_ + 1) {
++            seen_ground_ = false;
++            airborne_ = 0;
++        }
++        seen_ = true;
++        last_frame_ = frame;
++        if (!supported) {
++            if (seen_ground_) ++airborne_;
++            return 0;
++        }
++        // Sample before this tick integrates the suspension response.
++        const float impact = seen_ground_ && airborne_ >= 2 && std::isfinite(vertical_speed) && vertical_speed < -.025f ? -vertical_speed : 0.f;
++        seen_ground_ = true;
++        airborne_ = 0;
++        return impact;
++    }
++private:
++    uint64_t last_frame_ = 0;
++    unsigned airborne_ = 0;
++    bool seen_ = false, seen_ground_ = false;
++};
++
 +template <typename Peek>
 +void observe_player_contact(uint32_t pc, const uint32_t *registers, Peek peek,
-+                            void (*report)(void *, PlayerContact), void *context) {
++                            void (*report)(void *, PlayerContact), void *context,
++                            LandingContact &landing, uint64_t frame) {
 +    constexpr uint32_t relocated = 0x59f000;
 +    constexpr uint32_t wall_return = 0x3521c; // geo_view_scene_prep returned in g0
 +    constexpr uint32_t car_response = 0x350d0; // first instruction applying queued XYZ impulse
 +    if (pc >= relocated) pc -= relocated;
-+    if (pc != wall_return && pc != car_response) return;
++    constexpr uint32_t support_result = 0x35c88; // the four support probes have completed
++    if (pc != wall_return && pc != car_response && pc != support_result) return;
 +    const auto phase = peek(0x2020a8); // 6/7: racing, between GO and finish/time-up
-+    if (phase != 6 && phase != 7) return;
++    if (phase != 6 && phase != 7) {
++        landing = {};
++        return;
++    }
 +
 +    const auto node = pc == car_response ? registers[26] : peek(registers[31] + 0x1f0);
 +    if (!node || peek(node + 0x8c) != 0x213b40) return;
 +
-+    if (pc == wall_return) {
++    if (pc == support_result) {
++        const bool supported = (peek(0x213974) & 15u) != 0;
++        const auto vertical_speed = std::bit_cast<float>(peek(node + 0x30));
++        const float impact = landing.sample(frame,supported,vertical_speed);
++        if (impact > 0) report(context,{PlayerContact::Kind::Landing,impact,110});
++    } else if (pc == wall_return) {
 +        const auto penetration = std::bit_cast<float>(registers[16]);
-+        if (std::isfinite(penetration) && penetration > 0)
-+            report(context, {PlayerContact::Kind::Wall, penetration, 80});
++        if (std::isfinite(penetration) && (penetration > 0 || (peek(0x213960) & 15u)))
++            report(context, {PlayerContact::Kind::Wall, std::max(penetration,0.f), 80});
 +    } else {
 +        const auto impulse = std::bit_cast<float>(registers[27]);
 +        if (std::isfinite(impulse) && impulse > 0)
@@ -1256,17 +1293,23 @@
 +class ContactOnset {
 +public:
 +    float new_impact(PlayerContact::Kind kind, uint64_t frame, float magnitude) {
-+        // A multi-frame scrape should pulse once. Re-arm after two clear
-+        // native frames independently for walls and other cars.
-+        auto &last = kind == PlayerContact::Kind::Wall ? wall_ : car_;
++        if (kind == PlayerContact::Kind::Landing)
++            return std::clamp(.55f + magnitude * 2.f,.55f,1.f);
++
++        const bool wall = kind == PlayerContact::Kind::Wall;
++        auto &last = wall ? wall_ : car_;
 +        const bool onset = !last.seen || frame - last.frame > 2;
-+        last = {frame, true};
-+        if (!onset) return 0;
-+        const float scale = kind == PlayerContact::Kind::Wall ? 10.f : 5.f;
++        const bool scrape = wall && last.seen && frame - last.pulse >= 16;
++        last.frame = frame;
++        last.seen = true;
++        if (!onset && !scrape) return 0;
++        last.pulse = frame;
++        if (!onset) return std::clamp(.28f + magnitude * 4.f,.28f,.60f);
++        const float scale = wall ? 10.f : 5.f;
 +        return std::clamp(0.45f + magnitude * scale, 0.45f, 1.f);
 +    }
 +private:
-+    struct LastContact { uint64_t frame = 0; bool seen = false; };
++    struct LastContact { uint64_t frame = 0, pulse = 0; bool seen = false; };
 +    LastContact wall_, car_;
 +};
 +
@@ -1548,7 +1591,7 @@
  #ifdef M2_INSTRUCTION_BOUNDARY_HOOK
          fprintf(stderr,"Exact instruction boundary hook=%d (reference comparison uses outer loop)\n",int(instruction_boundary_hook));
  #endif
-@@ -422,6 +449,40 @@
+@@ -422,6 +449,41 @@
              // must not be mistaken for a machine, renderer or pacing stall.
              max_diagnostic_log=SDL_GetTicksNS()-now;
          };
@@ -1578,7 +1621,8 @@
 +                    feedback.impact(now, strength, contact.milliseconds);
 +                    if (display_settings.show_fps)
 +                        fprintf(stderr, "Haptic %s frame=%llu board_ns=%llu strength=%.3f duration_ms=%u\n",
-+                            contact.kind == app::rally::PlayerContact::Kind::Wall ? "wall" : "car",
++                            contact.kind == app::rally::PlayerContact::Kind::Wall ? "wall" :
++                            contact.kind == app::rally::PlayerContact::Kind::Car ? "car" : "landing",
 +                            static_cast<unsigned long long>(frame), static_cast<unsigned long long>(now),
 +                            double(strength), contact.milliseconds);
 +                }
@@ -1589,7 +1633,7 @@
          while(!quit) {
              const Uint64 input_start=audio_diagnostics?SDL_GetTicksNS():0;
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -437,7 +498,11 @@
+@@ -437,7 +499,11 @@
                  // held pedal or the Settings-opening finger into ImGui's mouse.
                  const bool blocked_pointer=touch.blocked_contacts();
                  if(event.type==SDL_EVENT_FINGER_DOWN) {
@@ -1602,7 +1646,7 @@
                          touch.visible=true;
                          touch_consumed=touch.down(event.tfinger.touchID,event.tfinger.fingerID,
                              event.tfinger.x*touch_width,event.tfinger.y*touch_height,
-@@ -464,22 +529,86 @@
+@@ -464,22 +530,86 @@
                          if(display.open()) display.set_open(false);else quit=true;
                      }
                  }
@@ -1690,7 +1734,7 @@
              std::array<bool,app::segarally::action_count> touch_actions{};
              using Action=app::segarally::Action;
              for(const auto &[action,button]:std::array<std::pair<Action,rally::Button>,8>{{
-@@ -492,7 +621,7 @@
+@@ -492,7 +622,7 @@
              const auto before=machine->stats();
              // Display navigation cannot advance replay events or change the
              // remembered shifter while guest execution is paused.
@@ -1699,7 +1743,7 @@
              if(replay && replay->apply(before.frames_rendered,in)) {
                  fprintf(stderr,"Input replay event: frame=%llu instructions=%llu cycles=%llu in0=%02x steer=%02x gas=%02x brake=%02x\n",
                      static_cast<unsigned long long>(before.frames_rendered),static_cast<unsigned long long>(before.instructions),
-@@ -509,10 +638,23 @@
+@@ -509,10 +639,23 @@
                  if(focused && !controls.binding() && touch.steering_active()) in.analog[0]=touch.steering_adc();
                  if(!stopped && !quit) touch.consume();
              } else {controls.sample(touch_actions,false);touch.clear();}
@@ -1726,7 +1770,7 @@
                  const uint64_t completed=machine->stats().instructions;
                  if(instruction_limit && completed>=instruction_limit) {
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -527,6 +669,10 @@
+@@ -527,6 +670,10 @@
  #endif
                  const Uint64 step_start=audio_diagnostics?SDL_GetTicksNS():0;
                  const auto outcome=machine->run_until_frame(budget);
@@ -1737,7 +1781,7 @@
                  if(audio_diagnostics) max_step=std::max(max_step,SDL_GetTicksNS()-step_start);
  #ifdef SEGARALLY_INPUT_RECORDING
                  if(recorded_resume){recorded_resume->after=srally::host_input::Witness::of(machine->stats());recorded_resume->reason=outcome.reason;recorded_result=outcome;}
-@@ -539,7 +685,21 @@
+@@ -539,7 +686,21 @@
                         a.reference_cycles!=b.reference_cycles || a.frames_rendered!=b.frames_rendered)
                          throw std::runtime_error("Native software/GPU machines diverged before presentation");
                  }
@@ -1760,7 +1804,7 @@
                  else if(outcome.reason!=Machine::Reason::Budget) {
                      stopped=true;result=3;audio.clear();
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -571,7 +731,13 @@
+@@ -571,7 +732,13 @@
                          if(producer_at) max_producer_gap=std::max(max_producer_gap,now-producer_at);
                          producer_at=now;
                      }
@@ -1774,7 +1818,7 @@
                      if(audio_diagnostics) max_audio_push=std::max(max_audio_push,SDL_GetTicksNS()-push_start);
                  }
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -596,7 +762,14 @@
+@@ -596,7 +763,14 @@
  #endif
              }
              if(quit && !new_frame) break;
@@ -1790,7 +1834,7 @@
              const Uint64 presentation_start=audio_diagnostics?SDL_GetTicksNS():0;
              if(show_display_controls && new_frame) {display.set_open(true);show_display_controls=false;}
              display.set_touch_interface(touch.visible);
-@@ -606,8 +779,41 @@
+@@ -606,8 +780,41 @@
  #ifdef SEGARALLY_NATIVE_METAL
              if(native_metal) {
                  if(new_frame) ++displayed;
@@ -1834,7 +1878,7 @@
              } else
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
-@@ -683,7 +889,11 @@
+@@ -683,7 +890,11 @@
                  if(!stopped)terminal_kind=(frame_limit&&displayed>=frame_limit)?record::TerminalKind::FrameLimit:record::TerminalKind::InstructionLimit;
  #endif
              }
@@ -1847,7 +1891,7 @@
                  // Pace the host to the machine's exact board time, without changing device clocks.
                  const Uint64 deadline=start+stats.board_time_ns,now=SDL_GetTicksNS();
                  if(audio_diagnostics && now>deadline) max_lateness=std::max(max_lateness,now-deadline);
-@@ -705,6 +915,10 @@
+@@ -705,6 +916,10 @@
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
          if(native_vulkan) native_vulkan->drain();
@@ -1983,12 +2027,12 @@
  
  	// if count == 0 then rolls over to max size
  	// Virtual On & Gunblade NY
-@@ -2186,8 +2209,46 @@
+@@ -2186,8 +2209,47 @@
  	return input;
  }
  
-+Geo::Geo(const Geo &owner, MotionSnapshot &snap) : wide_margin_(snap.wide_margin),
-+    buffer_(snap.words.data()), raster_(snap.raster), geo_(snap.geo) {
++Geo::Geo(const Geo &owner, const MotionSnapshot &snap, uint32_t *display_words) : wide_margin_(snap.wide_margin),
++    buffer_(display_words), raster_(snap.raster), geo_(snap.geo) {
 +    geo_.raster = &raster_;
 +    // Never retain pointers to the original mutable raster or display list.
 +    raster_.texture_rom = owner.raster_.texture_rom;
@@ -2001,10 +2045,11 @@
 +
 +std::vector<GeoPoly> Geo::replay_motion(const MotionSnapshot &snapshot,
 +                                       std::span<const MotionObject> overrides) const {
-+    auto scratch = std::make_unique<MotionSnapshot>(snapshot);
-+    auto renderer = std::unique_ptr<Geo>(new Geo(*this, *scratch));
++    // Copy the mutable decoder state only once, into the replay Geo.
++    auto words = std::make_unique<decltype(snapshot.words)>(snapshot.words);
++    auto renderer = std::unique_ptr<Geo>(new Geo(*this, snapshot, words->data()));
 +    renderer->overrides_ = overrides;
-+    renderer->parse(scratch->start);
++    renderer->parse(snapshot.start);
 +    return std::move(renderer->polys);
 +}
 +
@@ -2079,7 +2124,7 @@
      void set_wide_margin(int pixels) { wide_margin_ = pixels; }
  
  private:
-+    Geo(const Geo &, MotionSnapshot &);
++    Geo(const Geo &, const MotionSnapshot &, uint32_t *display_words);
 +    bool capture_motion_ = false;
 +    std::unique_ptr<MotionSnapshot> motion_;
 +    std::span<const MotionObject> overrides_;
@@ -2127,15 +2172,16 @@
  #include "runtime/model2a_clock.h"
  #include "runtime/gen_support.h"
  #ifdef M2_SRALLY_CONTROL
-@@ -60,6 +61,7 @@
+@@ -60,6 +61,8 @@
      uint64_t boundary_target = 0, boundary_first_frame = 0, prepared_count = 0;
      bool boundary_until_frame = false, boundary_prepared = false;
      Reason boundary_reason = Reason::Budget;
 +    std::function<void(uint64_t, uint64_t, app::rally::PlayerContact)> player_contact;
++    app::rally::LandingContact landing;
  #endif
  #ifdef M2_SRALLY_CONTROL
      std::unique_ptr<Model2AControl> control;
-@@ -290,10 +292,19 @@
+@@ -290,10 +293,19 @@
      static BoundaryAction instruction_boundary(void *context, uint64_t) {
          auto &self = *static_cast<Impl *>(context);
          const BoundaryAction action = self.prepare_instruction();
@@ -2150,13 +2196,13 @@
 +                    [](void *context, app::rally::PlayerContact contact) {
 +                        auto &machine = *static_cast<Impl *>(context);
 +                        machine.player_contact(machine.clock.now_ns(), machine.frames_rendered, contact);
-+                    }, &self);
++                    }, &self, self.landing, self.frames_rendered);
 +            }
 +        }
          return action;
      }
  #endif
-@@ -404,6 +415,13 @@
+@@ -404,6 +416,13 @@
  #endif
      return s;
  }
@@ -2170,7 +2216,7 @@
  Video &Model2AMachine::video() {
  #ifdef M2_SRALLY_VIDEO
      if (impl_->video) return impl_->video->video();
-@@ -426,6 +444,33 @@
+@@ -426,6 +445,34 @@
  #endif
      return {};
  }
@@ -2194,6 +2240,7 @@
 +    std::function<void(uint64_t, uint64_t, app::rally::PlayerContact)> observer) {
 +#ifdef M2_INSTRUCTION_BOUNDARY_HOOK
 +    if (impl_->options.instruction_boundary_hook) {
++        impl_->landing = {};
 +        impl_->player_contact = std::move(observer);
 +        return true;
 +    }

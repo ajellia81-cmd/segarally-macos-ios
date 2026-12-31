@@ -18,13 +18,14 @@ int main() {
         {0x2020a8, 7}, {0x2201f0, 0x500000}, {0x50008c, 0x213b40}
     };
     std::vector<PlayerContact> events;
-    auto sample = [&](uint32_t pc) {
+    LandingContact landing;
+    auto sample = [&](uint32_t pc, uint64_t frame = 0) {
         observe_player_contact(pc, registers.data(), [&](uint32_t address) {
             const auto it = ram.find(address);
             return it == ram.end() ? 0u : it->second;
         }, [](void *context, PlayerContact contact) {
             static_cast<std::vector<PlayerContact> *>(context)->push_back(contact);
-        }, &events);
+        }, &events, landing, frame);
     };
 
     sample(0x5d421c);
@@ -49,12 +50,41 @@ int main() {
     sample(0x5d40d0);
     assert(events.size() == 2);
 
+    ram[0x213960] = 1;
+    sample(0x5d421c);
+    assert(events.size() == 3 && events.back().kind == PlayerContact::Kind::Wall && events.back().strength == 0.f);
+    ram[0x213960] = 0;
+    ram[0x213974] = 15;
+    sample(0x5d4c88,1);
+    ram[0x213974] = 0;
+    sample(0x5d4c88,2);
+    sample(0x5d4c88,2);
+    sample(0x5d4c88,3);
+    ram[0x500030] = std::bit_cast<uint32_t>(-.08f);
+    ram[0x213974] = 2;
+    sample(0x5d4c88,4);
+    sample(0x5d4c88,4);
+    sample(0x5d4c88,5);
+    assert(events.size() == 4 && events.back().kind == PlayerContact::Kind::Landing && events.back().strength == .08f);
+    ram[0x213974] = 0;
+    sample(0x5d4c88,6);
+    sample(0x5d4c88,7);
+    ram[0x213974] = 8;
+    sample(0x5d4c88,9); // missing sample must not trigger a fabricated landing
+    assert(events.size() == 4);
+
     ContactOnset onset;
     assert(onset.new_impact(PlayerContact::Kind::Wall, 0, 0.02f) > 0);
     assert(onset.new_impact(PlayerContact::Kind::Wall, 0, 0.02f) == 0);
     assert(onset.new_impact(PlayerContact::Kind::Wall, 1, 0.03f) == 0);
     assert(onset.new_impact(PlayerContact::Kind::Car, 2, 0.03f) > 0);
     assert(onset.new_impact(PlayerContact::Kind::Wall, 4, 0.04f) > 0);
+
+    ContactOnset scrape;
+    assert(scrape.new_impact(PlayerContact::Kind::Wall,1,0.f) > 0);
+    for (unsigned frame=2; frame<17; ++frame)
+        assert(scrape.new_impact(PlayerContact::Kind::Wall,frame,0.f) == 0);
+    assert(scrape.new_impact(PlayerContact::Kind::Wall,17,0.f) == .28f);
 
     PhoneFeedback feedback;
     feedback.drive(0, 0x7f);
