@@ -774,23 +774,24 @@
  #include <cstring>
  
  namespace app::native {
-@@ -47,6 +49,15 @@
+@@ -47,6 +49,16 @@
      id<MTLDepthStencilState> depth_test = nil, no_depth = nil;
      id<MTLSamplerState> sampler = nil;
      MTLPixelFormat format = MTLPixelFormatInvalid;
 +    struct FrameResources {
-+        id<MTLCommandBuffer> command = nil;
++        __weak id<MTLCommandBuffer> command = nil;
 +        id<MTLBuffer> texram = nil, luma = nil, xlat = nil, tilepix = nil, tiledata = nil;
 +        id<MTLBuffer> edges = nil, vertices = nil;
 +        id<MTLTexture> depth = nil, foreground = nil;
 +    };
-+    // The presenter keeps at most two command buffers in flight. Never
-+    // overwrite shared uploads while Metal can still read them.
++    // The presenter retains submitted commands until completion. A weak
++    // reference also frees a slot when an unsubmitted command is discarded
++    // during a foreground transition.
 +    std::array<FrameResources, 3> uploads;
      Model2Frame frame;
      const std::array<uint8_t,256> gamma = model2_resources::make_gamma();
      std::string error;
-@@ -57,7 +68,21 @@
+@@ -57,7 +69,21 @@
          // source is the existing generated array, never rewritten for Metal.
          auto vs = [device newLibraryWithSource:@(vertex) options:nil error:&failure];
          if (!vs) { error = "Metal Model2 vertex library: " + describe(failure); return nil; }
@@ -813,7 +814,7 @@
          if (!fs) { error = "Metal Model2 fragment library: " + describe(failure); return nil; }
          auto *desc = [MTLRenderPipelineDescriptor new];
          desc.vertexFunction = [vs newFunctionWithName:@"main0"];
-@@ -79,6 +104,7 @@
+@@ -79,6 +105,7 @@
      auto &s = *impl_;
      s.polygon = s.back = s.front = s.quad = nil;
      s.depth_test = s.no_depth = nil;
@@ -821,7 +822,7 @@
      s.sampler = nil; s.device = nil; s.format = MTLPixelFormatInvalid;
  }
  bool MetalModel2::init(id<MTLDevice> device, MTLPixelFormat format) {
-@@ -111,34 +137,54 @@
+@@ -111,34 +138,55 @@
  }
  
  bool MetalModel2::encode(id<MTLCommandBuffer> command, id<MTLTexture> target, int w, int h,
@@ -852,7 +853,8 @@
 -    auto edges = buffer(std::max(sizeof(Model2Frame::PolyEdge), s.frame.edges().size() * sizeof(Model2Frame::PolyEdge)));
 -    auto vertices = buffer(std::max(sizeof(Model2Frame::PolyVertex), s.frame.vertices().size() * sizeof(Model2Frame::PolyVertex)));
 +    auto slot = std::find_if(s.uploads.begin(),s.uploads.end(),[](const Impl::FrameResources &item) {
-+        return !item.command || item.command.status >= MTLCommandBufferStatusCompleted;
++        id<MTLCommandBuffer> command = item.command;
++        return !command || command.status >= MTLCommandBufferStatusCompleted;
 +    });
 +    // Keep encode usable even when a caller has more buffers in flight.
 +    Impl::FrameResources temporary;
@@ -889,7 +891,7 @@
          s.error = "Metal Model2: frame resource allocation failed"; return false;
      }
      std::memcpy(texram.contents, mem.tex0, sheet_words * 4);
-@@ -148,7 +194,7 @@
+@@ -148,7 +196,7 @@
      for (unsigned layer = 0; layer < 4; ++layer)
          pack_tile_rows(video, layer, 0, 512, static_cast<uint16_t *>(tilepix.contents) + layer * 512 * 512);
      pack_tile_data(video, scale, static_cast<uint32_t *>(tiledata.contents));
@@ -898,7 +900,7 @@
      if (!s.frame.edges().empty()) std::memcpy(edges.contents, s.frame.edges().data(), s.frame.edges().size() * sizeof(Model2Frame::PolyEdge));
      if (!s.frame.vertices().empty()) std::memcpy(vertices.contents, s.frame.vertices().data(), s.frame.vertices().size() * sizeof(Model2Frame::PolyVertex));
      id<MTLTexture> front = nil;
-@@ -156,10 +202,13 @@
+@@ -156,10 +204,13 @@
          if (video.foreground_layer().size() != size_t(w) * size_t(h)) {
              s.error = "Metal Model2: incomplete CPU foreground"; return false;
          }
@@ -916,7 +918,7 @@
          if (!front) { s.error = "Metal Model2: foreground allocation failed"; return false; }
          [front replaceRegion:MTLRegionMake2D(0,0,NSUInteger(w),NSUInteger(h)) mipmapLevel:0
              withBytes:video.foreground_layer().data() bytesPerRow:size_t(w) * 4];
-@@ -176,13 +225,14 @@
+@@ -176,13 +227,14 @@
      encoder.label = @"Sega Rally Model 2";
      [encoder setCullMode:MTLCullModeNone];
      [encoder setDepthClipMode:MTLDepthClipModeClamp];
@@ -934,7 +936,7 @@
          if (pipeline == s.quad) {
              [encoder setFragmentTexture:front atIndex:0]; [encoder setFragmentSamplerState:s.sampler atIndex:0];
          } else {
-@@ -199,12 +249,18 @@
+@@ -199,12 +251,18 @@
          for (const auto &batch : s.frame.batches()) {
              if (!batch.count) continue;
              const auto &clip = batch.clip;
