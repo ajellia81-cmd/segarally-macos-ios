@@ -118,10 +118,22 @@
  #include <cstdio>
  #include <cstdlib>
  #include <exception>
-@@ -13,6 +16,133 @@
+@@ -13,6 +16,145 @@
  #include <unistd.h>
  
  extern int segarally_host_main(int argc, char **argv);
++
++bool RallyIOSForeground(SDL_Window *window)
++{
++    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return false;
++    if (!window) return true;
++    @autoreleasepool {
++        auto *uiWindow = (__bridge UIWindow *)SDL_GetPointerProperty(SDL_GetWindowProperties(window),
++            SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, nullptr);
++        UIWindowScene *scene = uiWindow.windowScene;
++        return !scene || scene.activationState == UISceneActivationStateForegroundActive;
++    }
++}
 +
 +// Touch and controller play both use the phone's haptics. Collision onset
 +// is a sharp transient, with the original short pulse as its tail.
@@ -252,7 +264,7 @@
  
  static int app_main(int argc, char **argv)
  {
-@@ -27,6 +157,24 @@
+@@ -27,6 +169,24 @@
              return 1;
          }
          [work setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
@@ -277,7 +289,7 @@
          NSString *assets = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"assets"];
          setenv("SEGARALLY_DATA_DIR", assets.fileSystemRepresentation, 1);
          setenv("SEGARALLY_SAVE_DIR", work.path.fileSystemRepresentation, 1);
-@@ -57,19 +205,12 @@
+@@ -57,19 +217,12 @@
  
  int main(int argc, char **argv)
  {
@@ -300,9 +312,11 @@
 -        const int result = SDL_RunApp(argc, argv, app_main, nullptr);
 -        fprintf(stderr, "SDL_RunApp returned %d\n", result);
 -        return result;
+-    }
+-}
 +        return SDL_RunApp(argc, argv, app_main, nullptr);
-     }
- }
++    }
++}
 --- a/src/app/native/metal/metal_presenter.h
 +++ b/src/app/native/metal/metal_presenter.h
 @@ -13,6 +13,7 @@
@@ -333,7 +347,7 @@
      bool capture(const std::filesystem::path &);
 --- a/src/app/native/metal/metal_presenter.mm
 +++ b/src/app/native/metal/metal_presenter.mm
-@@ -9,15 +9,51 @@
+@@ -9,15 +9,55 @@
  #import <QuartzCore/CAMetalLayer.h>
  #import <TargetConditionals.h>
  #include <algorithm>
@@ -360,14 +374,18 @@
 +- (void)tick:(CADisplayLink *)link { (void)link; }
 +@end
 +#endif
++
++#if TARGET_OS_IOS
++extern bool RallyIOSForeground(SDL_Window *window);
++#endif
  
  namespace app::native {
  namespace {
  constexpr int width = 496, height = 384;
 +
-+bool can_submit_gpu_work() {
++bool can_submit_gpu_work([[maybe_unused]] SDL_Window *window) {
 +#if TARGET_OS_IOS
-+    return UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
++    return RallyIOSForeground(window);
 +#else
 +    return true;
 +#endif
@@ -385,7 +403,7 @@
  std::string describe(NSError *error) {
      return error ? std::string(error.localizedDescription.UTF8String) : "unknown Metal error";
  }
-@@ -26,6 +62,73 @@
+@@ -26,6 +66,73 @@
      SDL_Window *window = nullptr;
      SDL_MetalView view = nullptr;
      CAMetalLayer *layer = nil;
@@ -459,7 +477,7 @@
      id<MTLDevice> device = nil;
      id<MTLCommandQueue> queue = nil;
      id<MTLTexture> screen = nil;
-@@ -35,6 +138,21 @@
+@@ -35,6 +142,21 @@
      MetalModel2 model2;
      MetalCrt crt;
      bool screen_ready = false, accurate_textures = false;
@@ -481,7 +499,7 @@
      Stats counts;
      std::string error;
  
-@@ -46,7 +164,14 @@
+@@ -46,7 +168,14 @@
                  command.status != MTLCommandBufferStatusError) break;
              [command waitUntilCompleted];
              if (command.status != MTLCommandBufferStatusCompleted) {
@@ -497,7 +515,7 @@
              }
              pending.pop_front();
          }
-@@ -113,9 +238,31 @@
+@@ -113,9 +242,31 @@
  const std::string &MetalPresenter::error() const { return impl_->error; }
  MetalPresenter::Stats MetalPresenter::stats() const { return impl_->counts; }
  void *MetalPresenter::metal_device() const { return (__bridge void *)impl_->device; }
@@ -510,8 +528,8 @@
 +}
 +void MetalPresenter::set_high_refresh_active(bool active) {
 +#if TARGET_OS_IOS
-+    impl_->refresh.paused = !active || !can_submit_gpu_work();
-+    if (!can_submit_gpu_work() && impl_->measuring) {
++    impl_->refresh.paused = !active || !can_submit_gpu_work(impl_->window);
++    if (!can_submit_gpu_work(impl_->window) && impl_->measuring) {
 +        impl_->rates->reset();
 +        impl_->measuring = false;
 +    }
@@ -529,7 +547,7 @@
      s.model2.shutdown(); s.crt.shutdown(); s.plain = nil; s.nearest = s.linear = nil; s.screen = nil;
      s.queue = nil; s.layer = nil; s.device = nil;
      if (s.view) SDL_Metal_DestroyView(s.view);
-@@ -137,21 +284,40 @@
+@@ -137,21 +288,40 @@
  #endif
      s.layer.maximumDrawableCount = 3;
      s.queue = [s.device newCommandQueue];
@@ -560,23 +578,23 @@
      auto &s = *impl_;
      if (!s.queue || !s.window) { s.error = "Metal presenter is not initialized"; return false; }
 +#if TARGET_OS_IOS
-+    if (s.measuring != settings.show_fps || !can_submit_gpu_work()) {
-+        s.measuring = settings.show_fps && can_submit_gpu_work();
++    if (s.measuring != settings.show_fps || !can_submit_gpu_work(s.window)) {
++        s.measuring = settings.show_fps && can_submit_gpu_work(s.window);
 +        s.rates->reset();
 +    }
 +#else
 +    (void)motion;
 +#endif
-+    if (!can_submit_gpu_work()) return true;
++    if (!can_submit_gpu_work(s.window)) return true;
      if (!s.retire(false)) return false;
-+    if (!can_submit_gpu_work()) return true;
++    if (!can_submit_gpu_work(s.window)) return true;
 +#if TARGET_OS_IOS
 +    if (s.measuring) s.write_fps_sample();
 +#endif
      id<CAMetalDrawable> drawable = nil;
      int pixel_w = 0, pixel_h = 0;
      if (!SDL_GetWindowSizeInPixels(s.window,&pixel_w,&pixel_h)) {
-@@ -168,26 +334,71 @@
+@@ -168,26 +338,71 @@
          ui_pass.colorAttachments[0].texture = drawable.texture;
          ui_pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
          ui_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -603,7 +621,7 @@
 +#endif
 +        if (!panel.new_frame_metal(settings,(__bridge void *)ui_pass,draw_overlay)) { s.error = panel.error(); return false; }
      } else ++s.counts.skipped_drawables;
-+    if (!can_submit_gpu_work()) return true;
++    if (!can_submit_gpu_work(s.window)) return true;
      auto command = [s.queue commandBuffer];
      if (!command) { s.error = "Metal command buffer unavailable"; return false; }
      command.label = @"Sega Rally player frame";
@@ -655,7 +673,7 @@
                      s.error = s.crt.error(); return false;
                  }
              } else if (!s.present_plain(command,target,viewport,settings.linear_filter)) return false;
-@@ -201,19 +412,43 @@
+@@ -201,19 +416,43 @@
          if (!panel.render_metal((__bridge void *)command,(__bridge void *)encoder)) {
              [encoder endEncoding]; s.error = panel.error(); return false;
          }
@@ -678,7 +696,7 @@
 +#endif
 +        [command presentDrawable:drawable];
 +    }
-+    if (!can_submit_gpu_work()) {
++    if (!can_submit_gpu_work(s.window)) {
 +        // Encoding updated our cached state, but no GPU work was submitted.
 +        s.screen_ready = false;
 +        return true;
@@ -808,7 +826,7 @@
      }
 --- /dev/null
 +++ b/src/app/rally_motion/arcade_motion.hpp
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,193 @@
 +/*
 +BSD 3-Clause License
 +
@@ -932,18 +950,20 @@
 +                x.matrix=y;
 +            }
 +            matches_=n;
-+            auto camera=n>=3 ? motion::camera_shift(a,b) : std::nullopt;
++            auto camera=n>=3 ? motion::paired_camera_shift(a,b) : std::nullopt;
 +            // Allow a small spread during turns (translation is only an
 +            // approximation), only when most of the display list matched.
 +            if(!camera && n>=8 && n*4>=next->objects.size()*3)
-+                camera=motion::camera_shift(a,b,.35f);
++                camera=motion::paired_camera_shift(a,b,.35f);
 +            // Culling and display-list insertions can replace many draw
 +            // commands between otherwise continuous frames. Accept sparse
 +            // overlap only with numerous anchors and tight camera consensus.
 +            const bool dense = n >= 3 && n >= next->objects.size()/2;
-+            const bool sparse = n >= 24 && n*8 >= std::max(current_->objects.size(),next->objects.size())
-+                && camera.has_value();
-+            if(!dense && !sparse) status_=TooFewMatches;
++            const bool sparse = n >= 24 && n*8 >= std::max(current_->objects.size(),next->objects.size());
++            // With sparse but substantial overlap, coherent turns can
++            // distribute translation across near and distant landmarks.
++            if (!camera && sparse) camera=motion::paired_camera_shift(a,b,.35f);
++            if(!dense && !(sparse && camera)) status_=TooFewMatches;
 +            else {
 +                // A turn can give distant objects different apparent
 +                // translations even when the scene remains continuous.
@@ -1002,7 +1022,7 @@
 +}
 --- /dev/null
 +++ b/src/app/rally_motion/motion.hpp
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,121 @@
 +/*
 +BSD 3-Clause License
 +
@@ -1074,16 +1094,7 @@
 +    return found;
 +}
 +using Shift = std::array<float,3>;
-+// A consensus translation is useful only when independent unique anchors agree.
-+inline std::optional<Shift> camera_shift(const Snapshot& a,const Snapshot& b,float tolerance=.1f) {
-+    std::vector<Shift> candidates;
-+    for(const auto& x:b.objects) {
-+        auto p=unique(a.objects,x);
-+        if(!p || !unique(b.objects,x) || !finite(x.matrix) || !finite(a.objects[*p].matrix))
-+            continue;
-+        const auto& y=a.objects[*p].matrix;
-+        candidates.push_back({x.matrix[9]-y[9],x.matrix[10]-y[10],x.matrix[11]-y[11]});
-+    }
++inline std::optional<Shift> camera_consensus(const std::vector<Shift>& candidates,float tolerance) {
 +    if(candidates.size()<3) return {};
 +    Shift median{};
 +    for(size_t k=0;k<3;++k) {
@@ -1100,6 +1111,29 @@
 +        agrees+=error<=tolerance;
 +    }
 +    return agrees>candidates.size()/2 ? std::optional<Shift>(median) : std::nullopt;
++}
++// A consensus translation is useful only when independent unique anchors agree.
++inline std::optional<Shift> camera_shift(const Snapshot& a,const Snapshot& b,float tolerance=.1f) {
++    std::vector<Shift> candidates;
++    for(const auto& x:b.objects) {
++        auto p=unique(a.objects,x);
++        if(!p || !unique(b.objects,x) || !finite(x.matrix) || !finite(a.objects[*p].matrix))
++            continue;
++        const auto& y=a.objects[*p].matrix;
++        candidates.push_back({x.matrix[9]-y[9],x.matrix[10]-y[10],x.matrix[11]-y[11]});
++    }
++    return camera_consensus(candidates,tolerance);
++}
++// The arcade decoder has already verified a one-to-one correspondence.
++inline std::optional<Shift> paired_camera_shift(const Snapshot& a,const Snapshot& b,float tolerance=.1f) {
++    std::vector<Shift> candidates;
++    candidates.reserve(b.objects.size());
++    for(size_t i=0;i<b.objects.size();++i) {
++        const auto& x=b.objects[i].matrix;
++        const auto& y=a.objects[i].matrix;
++        candidates.push_back({x[9]-y[9],x[10]-y[10],x[11]-y[11]});
++    }
++    return camera_consensus(candidates,tolerance);
 +}
 +inline Matrix interpolate(const Matrix& a,const Matrix& b,float t) {
 +    if (!finite(a) || !finite(b) || !std::isfinite(t)) return b;
@@ -1445,18 +1479,20 @@
  inline bool load(const std::filesystem::path &path, DisplaySettings &settings, std::string &error) {
 --- a/src/app/segarally_main.cpp
 +++ b/src/app/segarally_main.cpp
-@@ -1,5 +1,10 @@
+@@ -1,5 +1,12 @@
  // Shared Model2A host with SDL GPU and optional direct Metal/Vulkan presentation.
  #include "runtime/model2a_machine.h"
 +#ifdef SEGARALLY_IOS
 +#include "app/rally_motion/phone_feedback.hpp"
 +#include "app/rally_motion/player_contact.hpp"
++struct SDL_Window;
++extern bool RallyIOSForeground(SDL_Window *window);
 +extern void RallyPhoneFeedback(app::rally::FeedbackPulse pulse, bool diagnostics = false);
 +#endif
  #include "app/gpu/gpu_renderer.h"
  #include "app/gpu/crt_renderer.h"
  #include "app/gpu_device.h"
-@@ -24,6 +29,12 @@
+@@ -24,6 +31,12 @@
  #endif
  #include <SDL3/SDL.h>
  #include <SDL3/SDL_main.h>
@@ -1469,7 +1505,7 @@
  #include <algorithm>
  #include <array>
  #include <cstdio>
-@@ -105,6 +116,9 @@
+@@ -105,6 +118,9 @@
      bool touch_visible=false,unthrottled=false,hidden=false,fullscreen=false,sound=false;
      bool crt_requested=false,original_display=false,accurate_textures=false,show_display_controls=false;
      bool instruction_boundary_hook=false,audio_diagnostics=false;
@@ -1479,7 +1515,7 @@
  #ifdef SEGARALLY_NATIVE_METAL
      bool native_metal_requested=true;
  #else
-@@ -155,6 +169,9 @@
+@@ -155,6 +171,9 @@
          else if(arg=="--sound") sound=true;
          else if(arg=="--no-sound") sound_disabled=true;
          else if(arg=="--audio-diagnostics") audio_diagnostics=true;
@@ -1489,7 +1525,7 @@
          else if(arg=="--instruction-boundary-hook") instruction_boundary_hook=true;
          else if(arg=="--audio-capture") audio_path=value();
          else if(arg=="--audio-output-capture") audio_output_path=value();
-@@ -249,7 +266,9 @@
+@@ -249,7 +268,9 @@
  #endif
      // Fresh player preferences start with Arcade CRT. Loading a saved choice
      // below takes precedence; --original-display remains the explicit bypass.
@@ -1499,7 +1535,7 @@
      app::segarally::Controls controls;
      bool crt_ready=false;
      rally::AudioOutput audio;
-@@ -281,6 +300,12 @@
+@@ -281,6 +302,12 @@
  #endif
          if(!reference_path.empty()) {Machine::Options ref_options;ref_options.sound=sound;reference=std::make_unique<Machine>(images,ref_options);}
          machine=std::make_unique<Machine>(std::move(images),options);
@@ -1512,7 +1548,7 @@
  #ifdef M2_INSTRUCTION_BOUNDARY_HOOK
          fprintf(stderr,"Exact instruction boundary hook=%d (reference comparison uses outer loop)\n",int(instruction_boundary_hook));
  #endif
-@@ -422,6 +447,39 @@
+@@ -422,6 +449,40 @@
              // must not be mistaken for a machine, renderer or pacing stall.
              max_diagnostic_log=SDL_GetTicksNS()-now;
          };
@@ -1523,6 +1559,7 @@
 +        Uint64 source_start = 0;
 +        Uint64 source_end = 0;
 +        Uint64 previous_board_time = 0;
++        bool previous_motion_override = false;
 +        constexpr Uint64 output_period = 1'000'000'000 / 120;
 +        constexpr Uint64 arcade_period = rt::Model2AScreen::FRAME_NS;
 +#endif
@@ -1552,7 +1589,7 @@
          while(!quit) {
              const Uint64 input_start=audio_diagnostics?SDL_GetTicksNS():0;
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -437,7 +495,11 @@
+@@ -437,7 +498,11 @@
                  // held pedal or the Settings-opening finger into ImGui's mouse.
                  const bool blocked_pointer=touch.blocked_contacts();
                  if(event.type==SDL_EVENT_FINGER_DOWN) {
@@ -1565,9 +1602,37 @@
                          touch.visible=true;
                          touch_consumed=touch.down(event.tfinger.touchID,event.tfinger.fingerID,
                              event.tfinger.x*touch_width,event.tfinger.y*touch_height,
-@@ -471,15 +533,58 @@
+@@ -464,22 +529,86 @@
+                         if(display.open()) display.set_open(false);else quit=true;
+                     }
+                 }
++#ifndef SEGARALLY_IOS
+                 if(event.type==SDL_EVENT_WILL_ENTER_BACKGROUND) {background=true;input_transition=true;touch.cancel_all();audio.clear();save(*machine,saves);}
+                 if(event.type==SDL_EVENT_DID_ENTER_FOREGROUND) {background=false;input_transition=true;audio.clear();start=SDL_GetTicksNS()-machine->stats().board_time_ns;}
++#endif
+                 if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST) {focused=false;input_transition=true;touch.cancel_all();}
+                 if(event.type==SDL_EVENT_WINDOW_FOCUS_GAINED) {focused=true;input_transition=true;}
                  if(event.type==SDL_EVENT_WINDOW_RESIZED || event.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event.type==SDL_EVENT_WINDOW_SAFE_AREA_CHANGED) touch_layout();
              }
++#ifdef SEGARALLY_IOS
++            // LiveContainer owns UIKit's delegates. Read the real app and window
++            // scene state even when SDL never receives lifecycle events.
++            const bool suspended = !RallyIOSForeground(window);
++            if (suspended != background) {
++                background = suspended;
++                input_transition = true;
++                touch.cancel_all();
++                audio.clear();
++                if (background) {
++                    save(*machine,saves);
++                } else {
++                    start = SDL_GetTicksNS() - machine->stats().board_time_ns;
++                    focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
++                }
++                fprintf(stderr, "iOS lifecycle: %s frame=%llu\n", background ? "paused" : "resumed",
++                    static_cast<unsigned long long>(machine->stats().frames_rendered));
++            }
++#endif
              controls.poll();
 +#ifdef SEGARALLY_IOS
 +            if (controls.connected() && touch.visible) touch.cancel_all();
@@ -1625,7 +1690,7 @@
              std::array<bool,app::segarally::action_count> touch_actions{};
              using Action=app::segarally::Action;
              for(const auto &[action,button]:std::array<std::pair<Action,rally::Button>,8>{{
-@@ -492,7 +597,7 @@
+@@ -492,7 +621,7 @@
              const auto before=machine->stats();
              // Display navigation cannot advance replay events or change the
              // remembered shifter while guest execution is paused.
@@ -1634,7 +1699,7 @@
              if(replay && replay->apply(before.frames_rendered,in)) {
                  fprintf(stderr,"Input replay event: frame=%llu instructions=%llu cycles=%llu in0=%02x steer=%02x gas=%02x brake=%02x\n",
                      static_cast<unsigned long long>(before.frames_rendered),static_cast<unsigned long long>(before.instructions),
-@@ -509,10 +614,23 @@
+@@ -509,10 +638,23 @@
                  if(focused && !controls.binding() && touch.steering_active()) in.analog[0]=touch.steering_adc();
                  if(!stopped && !quit) touch.consume();
              } else {controls.sample(touch_actions,false);touch.clear();}
@@ -1661,7 +1726,7 @@
                  const uint64_t completed=machine->stats().instructions;
                  if(instruction_limit && completed>=instruction_limit) {
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -527,6 +645,10 @@
+@@ -527,6 +669,10 @@
  #endif
                  const Uint64 step_start=audio_diagnostics?SDL_GetTicksNS():0;
                  const auto outcome=machine->run_until_frame(budget);
@@ -1672,7 +1737,7 @@
                  if(audio_diagnostics) max_step=std::max(max_step,SDL_GetTicksNS()-step_start);
  #ifdef SEGARALLY_INPUT_RECORDING
                  if(recorded_resume){recorded_resume->after=srally::host_input::Witness::of(machine->stats());recorded_resume->reason=outcome.reason;recorded_result=outcome;}
-@@ -539,7 +661,21 @@
+@@ -539,7 +685,21 @@
                         a.reference_cycles!=b.reference_cycles || a.frames_rendered!=b.frames_rendered)
                          throw std::runtime_error("Native software/GPU machines diverged before presentation");
                  }
@@ -1695,7 +1760,7 @@
                  else if(outcome.reason!=Machine::Reason::Budget) {
                      stopped=true;result=3;audio.clear();
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -571,7 +707,13 @@
+@@ -571,7 +731,13 @@
                          if(producer_at) max_producer_gap=std::max(max_producer_gap,now-producer_at);
                          producer_at=now;
                      }
@@ -1709,7 +1774,7 @@
                      if(audio_diagnostics) max_audio_push=std::max(max_audio_push,SDL_GetTicksNS()-push_start);
                  }
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -596,7 +738,14 @@
+@@ -596,7 +762,14 @@
  #endif
              }
              if(quit && !new_frame) break;
@@ -1725,7 +1790,7 @@
              const Uint64 presentation_start=audio_diagnostics?SDL_GetTicksNS():0;
              if(show_display_controls && new_frame) {display.set_open(true);show_display_controls=false;}
              display.set_touch_interface(touch.visible);
-@@ -606,8 +755,38 @@
+@@ -606,8 +779,41 @@
  #ifdef SEGARALLY_NATIVE_METAL
              if(native_metal) {
                  if(new_frame) ++displayed;
@@ -1754,8 +1819,11 @@
 +                        motion_result = MotionPresentation::Late;
 +                    }
 +                    next_motion_output += output_period;
-+                    update_game = true;
 +                }
++                // A rejected pair can reuse the last raw render. If the
++                // cached screen contains a blend, restore raw geometry once.
++                update_game = update_game || blended.has_value() || previous_motion_override;
++                previous_motion_override = blended.has_value();
 +                machine->video().set_render_polys(blended ? &*blended : nullptr);
 +#endif
 +                const bool rendered = native_metal->render(machine->video(),display_settings,update_game,displayed!=0,display,overlay,motion_result);
@@ -1766,7 +1834,7 @@
              } else
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
-@@ -683,7 +862,11 @@
+@@ -683,7 +889,11 @@
                  if(!stopped)terminal_kind=(frame_limit&&displayed>=frame_limit)?record::TerminalKind::FrameLimit:record::TerminalKind::InstructionLimit;
  #endif
              }
@@ -1779,7 +1847,7 @@
                  // Pace the host to the machine's exact board time, without changing device clocks.
                  const Uint64 deadline=start+stats.board_time_ns,now=SDL_GetTicksNS();
                  if(audio_diagnostics && now>deadline) max_lateness=std::max(max_lateness,now-deadline);
-@@ -705,6 +888,10 @@
+@@ -705,6 +915,10 @@
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
          if(native_vulkan) native_vulkan->drain();

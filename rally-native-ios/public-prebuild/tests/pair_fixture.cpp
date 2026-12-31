@@ -88,5 +88,10 @@ int main(){
     for(unsigned i=0;i<28;++i) scattered->objects[i].matrix[9]+=.5f*i;
     m.push(4,std::move(scattered));
     assert(state()==M::TooFewMatches && !m.picture(*geo,.5));
+    m.clear();
+    auto sparse_turn=sparse_scene(1000,2);
+    for(unsigned i=0;i<28;++i) sparse_turn->objects[i].matrix[9]+=.02f*i;
+    m.push(1,sparse_scene(0,0)); m.push(2,std::move(sparse_turn));
+    assert(state()==M::Ready && m.picture(*geo,.5));
     std::puts("Pairing: continuity, cut, skipped tick, reset, relocation and status passed");
 }
