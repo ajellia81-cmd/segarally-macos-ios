@@ -1460,7 +1460,7 @@
 +} // namespace app::rally
 --- /dev/null
 +++ b/src/app/rally_motion/player_contact.hpp
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,138 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -1565,7 +1565,15 @@
 +        const bool wall = kind == PlayerContact::Kind::Wall;
 +        auto &last = wall ? wall_ : car_;
 +        const bool onset = !last.seen || frame - last.frame > 2;
-+        const bool scrape = wall && last.seen && frame - last.pulse >= 16;
++        // At 57.52 Hz, six frames give an 80 ms pulse room to finish
++        // while making sustained contact feel like a scrape.
++        const auto since_pulse = frame - last.pulse;
++        const bool scrape = wall && last.seen && since_pulse >= 6;
++        // The wall solver often sees a light touch before the actual hit.
++        // Compare against the last pulse, so a two-frame rise is retained.
++        const bool renewed_wall = wall && last.seen && since_pulse >= 2 &&
++            magnitude >= .06f && magnitude - last.pulse_magnitude >= .045f &&
++            magnitude >= last.pulse_magnitude * 1.7f;
 +        // Re-arm for a distinct rising impulse during sustained contact.
 +        // Weak responses can keep the ordinary contact latch alive.
 +        const bool renewed_car = !wall && last.seen && frame != last.frame &&
@@ -1574,14 +1582,19 @@
 +        last.frame = frame;
 +        last.magnitude = magnitude;
 +        last.seen = true;
-+        if (!onset && !scrape && !renewed_car) return 0;
++        if (!onset && !scrape && !renewed_wall && !renewed_car) return 0;
 +        last.pulse = frame;
-+        if (scrape && !onset) return std::clamp(.28f + magnitude * 4.f,.28f,.60f);
++        last.pulse_magnitude = magnitude;
++        if (scrape && !onset && !renewed_wall) return std::clamp(.28f + magnitude * 4.f,.28f,.60f);
 +        const float scale = wall ? 10.f : 5.f;
 +        return std::clamp(0.45f + magnitude * scale, 0.45f, 1.f);
 +    }
 +private:
-+    struct LastContact { uint64_t frame = 0, pulse = 0; float magnitude = 0; bool seen = false; };
++    struct LastContact {
++        uint64_t frame = 0, pulse = 0;
++        float magnitude = 0, pulse_magnitude = 0;
++        bool seen = false;
++    };
 +    LastContact wall_, car_;
 +};
 +
