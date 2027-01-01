@@ -73,6 +73,14 @@ int main() {
     sample(0x5d4c88,9); // missing sample must not trigger a fabricated landing
     assert(events.size() == 4);
 
+    LandingContact shallow;
+    assert(shallow.sample(1,true,0.f) == 0.f);
+    for (unsigned frame=2; frame<=8; ++frame)
+        assert(shallow.sample(frame,false,-.015f) == 0.f);
+    assert(shallow.sample(9,true,-.019f) == .019f);
+    assert(shallow.sample(10,false,0.f) == 0.f);
+    assert(shallow.sample(11,true,-.019f) == 0.f);
+
     ContactOnset onset;
     assert(onset.new_impact(PlayerContact::Kind::Wall, 0, 0.02f) > 0);
     assert(onset.new_impact(PlayerContact::Kind::Wall, 0, 0.02f) == 0);
@@ -110,5 +118,10 @@ int main() {
     // survive the selection of the winning pulse.
     feedback.impact(262'000'000, 0.9f, 80);
     const auto wall = feedback.take(262'000'000);
+    feedback.impact(264'000'000, 1.f, 80);
+    feedback.impact(264'000'000, .65f, 110, true);
+    feedback.impact(264'000'000, 1.f, 80);
+    const auto touchdown = feedback.take(264'000'000);
+    assert(touchdown.collision && touchdown.landing && touchdown.milliseconds == 110);
     assert(wall.collision && wall.milliseconds == 80 && wall.strength == 0.9f);
 }
