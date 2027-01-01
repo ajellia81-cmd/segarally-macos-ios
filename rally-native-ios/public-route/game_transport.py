@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import time
 from contextlib import contextmanager
 from http.client import HTTPException
 from pathlib import Path
@@ -55,10 +56,36 @@ def stage(name):
         raise RouteFailure("metadata or integrity check failed", stage=name) from None
 
 
-def strict_denial(reply):
-    status, _, location = reply
+def strict_denial(url, **kwargs):
+    headers = {}
+    status, _, location = request(url, error_headers=headers, **kwargs)
+    if status in (403, 429) and not location and urlsplit(url).netloc in ("api.github.com", "github.com"):
+        delay = rate_limit_delay(headers, time.time())
+        if delay is None:
+            print(f"Anonymous HTTP {status}: no rate-limit reset information; stopping.", flush=True)
+        elif delay > 120:
+            print(f"Anonymous HTTP {status}: rate-limit window exceeds 120s; stopping.", flush=True)
+        else:
+            print(f"Anonymous HTTP {status}: rate-limit headers require a {delay}s wait before one strict recheck.", flush=True)
+            time.sleep(delay)
+            status, _, location = request(url, **kwargs)
     if status != 404 or location:
         raise http_failure(status, "anonymous unredirected 404 required")
+
+
+def rate_limit_delay(headers, now):
+    # GitHub documents a Retry-After delay or the reset time for a fully
+    # exhausted bucket. Conflicting headers cannot shorten either wait.
+    delay = None
+    retry = headers.get("Retry-After", "")
+    if re.fullmatch(r"[0-9]{1,10}", retry):
+        delay = int(retry) + 1
+    if headers.get("X-RateLimit-Remaining") == "0":
+        reset = headers.get("X-RateLimit-Reset", "")
+        if not re.fullmatch(r"[0-9]{1,12}", reset) or int(reset) < int(now):
+            return None
+        delay = max(delay or 0, int(reset) - int(now) + 1)
+    return delay
 
 
 def json_call(url, token, *, method="GET", value=None, expect=200):
@@ -75,7 +102,7 @@ def read_asset(url, token, max_bytes):
     from probe_private_release import NoRedirect
     from urllib.error import HTTPError
     accept = "application/octet-stream"
-    strict_denial(request(url, accept=accept))
+    strict_denial(url, accept=accept)
     opener = urllib.request.build_opener(NoRedirect())
     try:
         response = opener.open(urllib.request.Request(url, headers={
@@ -102,7 +129,7 @@ def private_repo(token):
     if (identity.get("full_name") != REPO or identity.get("private") is not True
             or identity.get("visibility") != "private" or identity.get("owner", {}).get("login") != "ajellia81-cmd"):
         raise RuntimeError("Unexpected private repository")
-    strict_denial(request(BASE))
+    strict_denial(BASE)
 
 
 def asset_url(asset):
@@ -123,7 +150,7 @@ def check_draft(metadata, release_id, tag, canonical=None):
     slug = html[len(prefix):]
     if not re.fullmatch(r"untagged-[0-9a-f]{20}", slug) or (canonical is not None and slug != canonical):
         raise RuntimeError("Unexpected canonical draft path")
-    strict_denial(request(html))
+    strict_denial(html)
     return slug
 
 
@@ -131,7 +158,7 @@ def browser_asset(asset, slug, name):
     expected = f"https://github.com/{REPO}/releases/download/{slug}/{name}"
     if asset.get("browser_download_url") != expected:
         raise RuntimeError("Unexpected canonical asset path")
-    strict_denial(request(expected))
+    strict_denial(expected)
 
 
 def input_draft(token, release_id):
@@ -139,7 +166,7 @@ def input_draft(token, release_id):
         raise RuntimeError("Input ID differs from the authorized draft")
     url = f"{BASE}/releases/{release_id}"
     metadata = json_call(url, token)
-    strict_denial(request(url))
+    strict_denial(url)
     slug = check_draft(metadata, release_id, "rally-native-input", INPUT_CANONICAL_TAG)
     assets = metadata.get("assets", [])
     if (len(assets) != 1 or assets[0].get("name") != INPUT_NAME
@@ -205,7 +232,7 @@ def deliver(path, token, input_url, *, synthetic=False):
     delivered = False
     try:
         with stage("verify result draft"):
-            strict_denial(request(draft))
+            strict_denial(draft)
             upload = f"https://uploads.github.com/repos/{REPO}/releases/{rid}/assets"
             slug = check_draft(result, rid, tag)
             if result.get("upload_url") != upload + "{?name,label}":

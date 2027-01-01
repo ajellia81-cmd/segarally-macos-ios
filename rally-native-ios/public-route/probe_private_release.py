@@ -20,7 +20,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def request(url, *, method="GET", token=None, data=None, mime=None,
-            accept="application/vnd.github+json"):
+            accept="application/vnd.github+json", error_headers=None):
     parts = urlsplit(url)
     allowed = {"api.github.com", "uploads.github.com"}
     if not token:
@@ -38,6 +38,11 @@ def request(url, *, method="GET", token=None, data=None, mime=None,
             return reply.status, reply.read(1024 * 1024 + 1), None
     except HTTPError as exc:
         with exc:
+            if error_headers is not None:
+                for name in ("Retry-After", "X-RateLimit-Remaining", "X-RateLimit-Reset"):
+                    value = exc.headers.get(name)
+                    if value is not None:
+                        error_headers[name] = value
             return exc.code, b"", exc.headers.get("Location")
 
 

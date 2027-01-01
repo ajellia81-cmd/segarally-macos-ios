@@ -2,14 +2,57 @@
 import os
 from pathlib import Path
 import sys
+from unittest.mock import patch
 import tempfile
 
 import game_transport as transport
+
+def check_rate_limit():
+    allowed = (404, b"", None)
+    limited = (403, b"", None)
+
+    def scenario(first, headers, second, wait, final_status=None):
+        def first_reply(url, *, error_headers=None):
+            if error_headers is not None:
+                error_headers.update(headers)
+                return first
+            return second
+
+        with patch.object(transport, "request", side_effect=first_reply) as request, \
+             patch.object(transport.time, "sleep") as sleep, \
+             patch.object(transport.time, "time", return_value=1000):
+            try:
+                transport.strict_denial(transport.BASE)
+            except transport.RouteFailure as error:
+                if error.status != final_status:
+                    raise
+            else:
+                if final_status is not None:
+                    raise RuntimeError("Invalid response was accepted")
+            if wait is None:
+                sleep.assert_not_called()
+            else:
+                sleep.assert_called_once_with(wait)
+            if request.call_count != (1 if wait is None else 2):
+                raise RuntimeError("Unexpected strict recheck count")
+
+    scenario(allowed, {}, None, None)
+    scenario(limited, {}, None, None, 403)
+    scenario(limited, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1030"}, allowed, 31)
+    scenario((429, b"", None), {"Retry-After": "4"}, allowed, 5)
+    scenario(limited, {"Retry-After": "5", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1030"}, allowed, 31)
+    scenario(limited, {"Retry-After": "5"}, (404, b"", "https://example.invalid/"), 6, 404)
+    scenario(limited, {"Retry-After": "5"}, limited, 6, 403)
+    scenario(limited, {"Retry-After": "121"}, None, None, 403)
+    scenario((403, b"", "https://example.invalid/"), {"Retry-After": "5"}, None, None, 403)
+    print("Synthetic rate-limit regression checks passed.", flush=True)
+
 
 def main():
     if (os.environ.get("GITHUB_REPOSITORY") != "ajellia81-cmd/segarally-macos-ios"
             or any(os.environ.get(v) != "ajellia81-cmd" for v in ("GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR"))):
         raise RuntimeError("owner invocation required")
+    check_rate_limit()
     token = os.environ["RALLY_PRIVATE_DELIVERY_TOKEN"]
     with transport.stage("private repository"):
         transport.private_repo(token)
