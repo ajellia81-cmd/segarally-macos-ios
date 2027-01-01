@@ -120,9 +120,16 @@ int main() {
 
     ContactOnset scrape;
     assert(scrape.new_impact(PlayerContact::Kind::Wall,1,0.f) > 0);
-    for (unsigned frame=2; frame<17; ++frame)
-        assert(scrape.new_impact(PlayerContact::Kind::Wall,frame,0.f) == 0);
-    assert(scrape.new_impact(PlayerContact::Kind::Wall,17,0.f) == .28f);
+    for (unsigned frame=2; frame<=19; ++frame)
+        assert(scrape.new_impact(PlayerContact::Kind::Wall,frame,0.f) ==
+               ((frame-1)%6 == 0 ? .28f : 0.f));
+
+    ContactOnset growing_wall;
+    assert(growing_wall.new_impact(PlayerContact::Kind::Wall,2418,.0213159f) > 0);
+    assert(growing_wall.new_impact(PlayerContact::Kind::Wall,2419,.0997202f) == 0);
+    assert(growing_wall.new_impact(PlayerContact::Kind::Wall,2420,.137093f) == 1.f);
+    assert(growing_wall.new_impact(PlayerContact::Kind::Wall,2421,.136199f) == 0);
+    assert(growing_wall.new_impact(PlayerContact::Kind::Wall,2422,.109247f) == 0);
 
     PhoneFeedback feedback;
     feedback.drive(0, 0x7f);
