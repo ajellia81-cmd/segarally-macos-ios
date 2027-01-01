@@ -109,6 +109,14 @@ int main() {
     assert(onset.new_impact(PlayerContact::Kind::Car, 2, 0.03f) > 0);
     assert(onset.new_impact(PlayerContact::Kind::Wall, 4, 0.04f) > 0);
 
+    ContactOnset sustained_car;
+    assert(sustained_car.new_impact(PlayerContact::Kind::Car, 10, .04f) > 0.f);
+    for (uint64_t frame = 11; frame <= 16; ++frame)
+        assert(sustained_car.new_impact(PlayerContact::Kind::Car, frame, .003f) == 0.f);
+    assert(sustained_car.new_impact(PlayerContact::Kind::Car, 17, .027f) > 0.f);
+    assert(sustained_car.new_impact(PlayerContact::Kind::Car, 17, .09f) == 0.f);
+    assert(sustained_car.new_impact(PlayerContact::Kind::Car, 18, .06f) == 0.f);
+
     ContactOnset scrape;
     assert(scrape.new_impact(PlayerContact::Kind::Wall,1,0.f) > 0);
     for (unsigned frame=2; frame<17; ++frame)
@@ -145,4 +153,17 @@ int main() {
     const auto touchdown = feedback.take(264'000'000);
     assert(touchdown.collision && touchdown.landing && touchdown.milliseconds == 110);
     assert(wall.collision && wall.milliseconds == 80 && wall.strength == 0.9f);
+
+    PhoneFeedback concurrent;
+    constexpr uint64_t ms = 1'000'000;
+    concurrent.impact(0, .70f, 110, true);
+    concurrent.impact(0, .57f, 110, false, true);
+    assert(concurrent.take(0).landing);
+    assert(!concurrent.take(60 * ms).milliseconds);
+    concurrent.impact(80 * ms, .85f, 110, false, true);
+    assert(!concurrent.take(109 * ms).milliseconds);
+    concurrent.impact(110 * ms, 1.f, 80);
+    const auto car = concurrent.take(110 * ms);
+    assert(car.car && car.collision && !car.landing && car.strength == .85f);
+    assert(!concurrent.take(111 * ms).milliseconds);
 }
