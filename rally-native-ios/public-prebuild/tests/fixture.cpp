@@ -1,8 +1,31 @@
 #include "motion.hpp"
+#include "app/rally_motion/display_pacing.hpp"
 #include <cassert>
 #include <cstdio>
 #include <set>
 int main() {
+    using app::rally::DisplayPacing;
+    DisplayPacing pacing;
+    constexpr uint64_t epoch = 1'000'000'000;
+    pacing.seed(epoch, epoch + DisplayPacing::period);
+    auto target = epoch + DisplayPacing::period;
+    auto last_target = epoch;
+    for (unsigned i = 0; i < 1200; ++i) {
+        // A late run-loop pass can expose the next compositor timestamp.
+        pacing.sync(target + (i % 11 == 0 ? DisplayPacing::period : 0));
+        assert(pacing.target() == target);
+        assert(pacing.due() == target - DisplayPacing::lead);
+        const auto next_target = pacing.take(pacing.due());
+        assert(next_target > last_target);
+        last_target = next_target;
+        target += DisplayPacing::period;
+    }
+    assert(pacing.take(target + 3 * DisplayPacing::period + 1) ==
+           target + 3 * DisplayPacing::period);
+    pacing.reset();
+    pacing.seed(epoch,0);
+    assert(pacing.due() == epoch);
+
     using namespace motion;
     unsigned pictures=0;
     uint64_t last=0;

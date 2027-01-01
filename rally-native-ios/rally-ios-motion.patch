@@ -338,16 +338,17 @@
      MetalPresenter();
      ~MetalPresenter();
      MetalPresenter(const MetalPresenter &) = delete;
-@@ -21,6 +22,8 @@
+@@ -21,6 +22,9 @@
      // input and audio. Only SDL_Metal_* connects its view to CAMetalLayer.
      bool init(SDL_Window *);
      void shutdown();
 +    bool supports_high_refresh() const;
 +    void set_high_refresh_active(bool active);
++    uint64_t next_display_target_ns() const;
      void *metal_device() const; // Borrowed id<MTLDevice>, valid until shutdown.
      const std::string &error() const;
      Stats stats() const;
-@@ -28,7 +31,7 @@
+@@ -28,7 +32,7 @@
      // controls affect this frame. A hidden/minimized/unavailable drawable still
      // permits offscreen game updates. Settings render last, outside CRT effects.
      bool render(const rt::Video &, DisplaySettings &, bool update_game, bool has_game,
@@ -358,7 +359,7 @@
      bool capture(const std::filesystem::path &);
 --- a/src/app/native/metal/metal_presenter.mm
 +++ b/src/app/native/metal/metal_presenter.mm
-@@ -9,15 +9,55 @@
+@@ -9,15 +9,56 @@
  #import <QuartzCore/CAMetalLayer.h>
  #import <TargetConditionals.h>
  #include <algorithm>
@@ -379,10 +380,11 @@
 +#import <UIKit/UIKit.h>
 +#import <QuartzCore/CADisplayLink.h>
 +@interface RallyRefreshTarget : NSObject
++@property(nonatomic) CFTimeInterval targetTime;
 +- (void)tick:(CADisplayLink *)link;
 +@end
 +@implementation RallyRefreshTarget
-+- (void)tick:(CADisplayLink *)link { (void)link; }
++- (void)tick:(CADisplayLink *)link { self.targetTime = link.targetTimestamp; }
 +@end
 +#endif
 +
@@ -414,12 +416,13 @@
  std::string describe(NSError *error) {
      return error ? std::string(error.localizedDescription.UTF8String) : "unknown Metal error";
  }
-@@ -26,6 +66,79 @@
+@@ -26,6 +67,80 @@
      SDL_Window *window = nullptr;
      SDL_MetalView view = nullptr;
      CAMetalLayer *layer = nil;
 +#if TARGET_OS_IOS
 +    CADisplayLink *refresh = nil;
++    RallyRefreshTarget *refresh_target = nil;
 +    struct PresentRates {
 +        std::mutex mutex;
 +        uint64_t generation = 0;
@@ -494,7 +497,7 @@
      id<MTLDevice> device = nil;
      id<MTLCommandQueue> queue = nil;
      id<MTLTexture> screen = nil;
-@@ -35,6 +148,21 @@
+@@ -35,6 +150,21 @@
      MetalModel2 model2;
      MetalCrt crt;
      bool screen_ready = false, accurate_textures = false;
@@ -516,7 +519,7 @@
      Stats counts;
      std::string error;
  
-@@ -46,7 +174,14 @@
+@@ -46,7 +176,14 @@
                  command.status != MTLCommandBufferStatusError) break;
              [command waitUntilCompleted];
              if (command.status != MTLCommandBufferStatusCompleted) {
@@ -532,7 +535,7 @@
              }
              pending.pop_front();
          }
-@@ -113,9 +248,31 @@
+@@ -113,9 +250,45 @@
  const std::string &MetalPresenter::error() const { return impl_->error; }
  MetalPresenter::Stats MetalPresenter::stats() const { return impl_->counts; }
  void *MetalPresenter::metal_device() const { return (__bridge void *)impl_->device; }
@@ -545,8 +548,13 @@
 +}
 +void MetalPresenter::set_high_refresh_active(bool active) {
 +#if TARGET_OS_IOS
-+    impl_->refresh.paused = !active || !can_submit_gpu_work(impl_->window);
-+    if (!can_submit_gpu_work(impl_->window) && impl_->measuring) {
++    const bool foreground = can_submit_gpu_work(impl_->window);
++    const bool pause = !active || !foreground;
++    if (impl_->refresh && impl_->refresh.paused != pause) {
++        impl_->refresh_target.targetTime = 0;
++        impl_->refresh.paused = pause;
++    }
++    if (!foreground && impl_->measuring) {
 +        impl_->rates->reset();
 +        impl_->measuring = false;
 +    }
@@ -554,17 +562,26 @@
 +    (void)active;
 +#endif
 +}
++uint64_t MetalPresenter::next_display_target_ns() const {
++#if TARGET_OS_IOS
++    const auto target = impl_->refresh_target.targetTime;
++    const auto now = CACurrentMediaTime();
++    if (target > now && target - now < 0.025)
++        return SDL_GetTicksNS() + uint64_t((target - now) * 1e9);
++#endif
++    return 0;
++}
  bool MetalPresenter::wait_idle() { return impl_->retire(true); }
  void MetalPresenter::shutdown() {
      auto &s = *impl_; s.retire(true);
 +#if TARGET_OS_IOS
-+    [s.refresh invalidate]; s.refresh = nil;
++    [s.refresh invalidate]; s.refresh = nil; s.refresh_target = nil;
 +    s.rates->reset(); s.measuring = false;
 +#endif
      s.model2.shutdown(); s.crt.shutdown(); s.plain = nil; s.nearest = s.linear = nil; s.screen = nil;
      s.queue = nil; s.layer = nil; s.device = nil;
      if (s.view) SDL_Metal_DestroyView(s.view);
-@@ -137,21 +294,49 @@
+@@ -137,21 +310,50 @@
  #endif
      s.layer.maximumDrawableCount = 3;
      s.queue = [s.device newCommandQueue];
@@ -582,7 +599,8 @@
 +    const auto properties = SDL_GetWindowProperties(window);
 +    auto *window_ui = (__bridge UIWindow *)SDL_GetPointerProperty(properties,SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER,nullptr);
 +    if (window_ui.screen.maximumFramesPerSecond >= 120) {
-+        s.refresh = [window_ui.screen displayLinkWithTarget:[RallyRefreshTarget new] selector:@selector(tick:)];
++        s.refresh_target = [RallyRefreshTarget new];
++        s.refresh = [window_ui.screen displayLinkWithTarget:s.refresh_target selector:@selector(tick:)];
 +        s.refresh.preferredFrameRateRange = CAFrameRateRangeMake(120,120,120);
 +        [s.refresh addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 +    }
@@ -620,7 +638,7 @@
      id<CAMetalDrawable> drawable = nil;
      int pixel_w = 0, pixel_h = 0;
      if (!SDL_GetWindowSizeInPixels(s.window,&pixel_w,&pixel_h)) {
-@@ -162,32 +347,80 @@
+@@ -162,32 +364,80 @@
          s.layer.drawableSize = CGSizeMake(pixel_w,pixel_h);
          drawable = [s.layer nextDrawable];
      }
@@ -708,7 +726,7 @@
                      s.error = s.crt.error(); return false;
                  }
              } else if (!s.present_plain(command,target,viewport,settings.linear_filter)) return false;
-@@ -201,19 +434,45 @@
+@@ -201,19 +451,45 @@
          if (!panel.render_metal((__bridge void *)command,(__bridge void *)encoder)) {
              [encoder endEncoding]; s.error = panel.error(); return false;
          }
@@ -1164,6 +1182,52 @@
 +};
 +}
 --- /dev/null
++++ b/src/app/rally_motion/display_pacing.hpp
+@@ -0,0 +1,43 @@
++#pragma once
++
++#include <cstdint>
++
++namespace app::rally {
++
++// Work ahead of the compositor's target, but sample motion at the target.
++// Clock values use the same monotonic host time as the board pacing.
++class DisplayPacing {
++public:
++    static constexpr uint64_t period = 1'000'000'000 / 120;
++    static constexpr uint64_t lead = 2'000'000;
++
++    void reset() { next_ = last_ = 0; }
++
++    void seed(uint64_t now, uint64_t display_target) {
++        if (!next_) next_ = display_target > now ? display_target : now + lead;
++    }
++
++    void sync(uint64_t display_target) {
++        if (!next_ || display_target <= last_) return;
++        // A newer callback can follow a delayed run-loop pass. Rephase only
++        // to the nearest slot so it cannot skip work that is already due.
++        if (display_target > next_ && display_target - next_ >= period / 2)
++            display_target -= ((display_target - next_ + period / 2) / period) * period;
++        if (display_target > last_ && display_target + period / 2 >= next_ &&
++            display_target <= next_ + period / 2) next_ = display_target;
++    }
++
++    uint64_t due() const { return next_ > lead ? next_ - lead : 0; }
++    uint64_t target() const { return next_; }
++    uint64_t take(uint64_t now) {
++        if (now > next_) next_ += ((now - next_) / period) * period;
++        last_ = next_;
++        next_ += period;
++        return last_;
++    }
++
++private:
++    uint64_t next_ = 0, last_ = 0;
++};
++
++} // namespace app::rally
+--- /dev/null
 +++ b/src/app/rally_motion/motion.hpp
 @@ -0,0 +1,121 @@
 +/*
@@ -1353,7 +1417,7 @@
 +} // namespace app::rally
 --- /dev/null
 +++ b/src/app/rally_motion/player_contact.hpp
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,114 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -1376,15 +1440,20 @@
 +class LandingContact {
 +public:
 +    float sample(uint64_t frame, bool supported, float vertical_speed) {
-+        if (seen_ && frame == last_frame_) return 0;
-+        if (!seen_ || frame != last_frame_ + 1) {
++        // Physics can run twice in one video frame and not at all in the
++        // next one. Preserve a flight already observed on multiple frames
++        // across one missing video number, without counting the gap itself.
++        const bool same_frame = seen_ && frame == last_frame_;
++        const bool short_gap = seen_ && frame > last_frame_ && frame - last_frame_ == 2 &&
++            airborne_ >= (supported ? 4u : 2u);
++        if (!seen_ || (!same_frame && !short_gap && frame != last_frame_ + 1)) {
 +            seen_ground_ = false;
 +            airborne_ = 0;
 +        }
 +        seen_ = true;
 +        last_frame_ = frame;
 +        if (!supported) {
-+            if (seen_ground_) ++airborne_;
++            if (seen_ground_ && (!same_frame || !airborne_)) ++airborne_;
 +            return 0;
 +        }
 +        // Sample before this tick integrates the suspension response.
@@ -1684,12 +1753,13 @@
  #include "app/gpu/gpu_renderer.h"
  #include "app/gpu/crt_renderer.h"
  #include "app/gpu_device.h"
-@@ -24,6 +31,12 @@
+@@ -24,6 +31,13 @@
  #endif
  #include <SDL3/SDL.h>
  #include <SDL3/SDL_main.h>
 +#if defined(SEGARALLY_IOS) && defined(SEGARALLY_NATIVE_METAL)
 +#include "app/rally_motion/arcade_motion.hpp"
++#include "app/rally_motion/display_pacing.hpp"
 +#include "runtime/model2a_clock.h"
 +#include "runtime/video.h"
 +#define SEGARALLY_IOS_MOTION 1
@@ -1697,7 +1767,7 @@
  #include <algorithm>
  #include <array>
  #include <cstdio>
-@@ -105,6 +118,9 @@
+@@ -105,6 +119,9 @@
      bool touch_visible=false,unthrottled=false,hidden=false,fullscreen=false,sound=false;
      bool crt_requested=false,original_display=false,accurate_textures=false,show_display_controls=false;
      bool instruction_boundary_hook=false,audio_diagnostics=false;
@@ -1707,7 +1777,7 @@
  #ifdef SEGARALLY_NATIVE_METAL
      bool native_metal_requested=true;
  #else
-@@ -155,6 +171,9 @@
+@@ -155,6 +172,9 @@
          else if(arg=="--sound") sound=true;
          else if(arg=="--no-sound") sound_disabled=true;
          else if(arg=="--audio-diagnostics") audio_diagnostics=true;
@@ -1717,7 +1787,7 @@
          else if(arg=="--instruction-boundary-hook") instruction_boundary_hook=true;
          else if(arg=="--audio-capture") audio_path=value();
          else if(arg=="--audio-output-capture") audio_output_path=value();
-@@ -249,7 +268,9 @@
+@@ -249,7 +269,9 @@
  #endif
      // Fresh player preferences start with Arcade CRT. Loading a saved choice
      // below takes precedence; --original-display remains the explicit bypass.
@@ -1727,7 +1797,7 @@
      app::segarally::Controls controls;
      bool crt_ready=false;
      rally::AudioOutput audio;
-@@ -281,6 +302,12 @@
+@@ -281,6 +303,12 @@
  #endif
          if(!reference_path.empty()) {Machine::Options ref_options;ref_options.sound=sound;reference=std::make_unique<Machine>(images,ref_options);}
          machine=std::make_unique<Machine>(std::move(images),options);
@@ -1740,19 +1810,18 @@
  #ifdef M2_INSTRUCTION_BOUNDARY_HOOK
          fprintf(stderr,"Exact instruction boundary hook=%d (reference comparison uses outer loop)\n",int(instruction_boundary_hook));
  #endif
-@@ -422,6 +449,42 @@
+@@ -422,6 +450,41 @@
              // must not be mistaken for a machine, renderer or pacing stall.
              max_diagnostic_log=SDL_GetTicksNS()-now;
          };
 +#ifdef SEGARALLY_IOS_MOTION
 +        app::ArcadeMotion motion;
 +        auto *motion_geo = machine->motion_geo();
-+        Uint64 next_motion_output = 0;
++        app::rally::DisplayPacing output_pacing;
 +        Uint64 source_start = 0;
 +        Uint64 source_end = 0;
 +        Uint64 previous_board_time = 0;
 +        bool previous_motion_override = false;
-+        constexpr Uint64 output_period = 1'000'000'000 / 120;
 +        constexpr Uint64 arcade_period = rt::Model2AScreen::FRAME_NS;
 +#endif
 +#ifdef SEGARALLY_IOS
@@ -1796,7 +1865,7 @@
                          touch.visible=true;
                          touch_consumed=touch.down(event.tfinger.touchID,event.tfinger.fingerID,
                              event.tfinger.x*touch_width,event.tfinger.y*touch_height,
-@@ -464,22 +531,86 @@
+@@ -464,22 +531,93 @@
                          if(display.open()) display.set_open(false);else quit=true;
                      }
                  }
@@ -1851,7 +1920,8 @@
 +            if(background) {
 +#ifdef SEGARALLY_IOS_MOTION
 +                motion.clear();
-+                source_end = next_motion_output = previous_board_time = 0;
++                source_end = previous_board_time = 0;
++                output_pacing.reset();
 +                if (motion_geo) motion_geo->capture_motion(false);
 +#endif
 +                controls.sample({},false);producer_at=0;SDL_Delay(20);continue;
@@ -1869,13 +1939,19 @@
 +                focused && native_metal->supports_high_refresh();
 +            if (!use_motion || input_transition) {
 +                motion.clear();
-+                source_end = next_motion_output = previous_board_time = 0;
++                source_end = previous_board_time = 0;
++                output_pacing.reset();
 +            }
 +            if (motion_geo) motion_geo->capture_motion(use_motion);
 +            const Uint64 frame_now = SDL_GetTicksNS();
-+            const bool hold_source = use_motion && frame_now < source_end;
-+            if (hold_source && frame_now < next_motion_output) {
-+                SDL_DelayNS(std::min(source_end, next_motion_output) - frame_now);
++            if (use_motion) output_pacing.sync(native_metal->next_display_target_ns());
++            // If the imminent display slot falls in the next board interval,
++            // start that tick early enough to submit before the display latch.
++            const auto source_due = output_pacing.target() >= source_end
++                ? std::min(source_end, output_pacing.due()) : source_end;
++            const bool hold_source = use_motion && frame_now < source_due;
++            if (hold_source && frame_now < output_pacing.due()) {
++                SDL_DelayPrecise(std::min(source_due, output_pacing.due()) - frame_now);
 +                continue;
 +            }
 +#else
@@ -1884,7 +1960,7 @@
              std::array<bool,app::segarally::action_count> touch_actions{};
              using Action=app::segarally::Action;
              for(const auto &[action,button]:std::array<std::pair<Action,rally::Button>,8>{{
-@@ -492,7 +623,7 @@
+@@ -492,7 +630,7 @@
              const auto before=machine->stats();
              // Display navigation cannot advance replay events or change the
              // remembered shifter while guest execution is paused.
@@ -1893,7 +1969,7 @@
              if(replay && replay->apply(before.frames_rendered,in)) {
                  fprintf(stderr,"Input replay event: frame=%llu instructions=%llu cycles=%llu in0=%02x steer=%02x gas=%02x brake=%02x\n",
                      static_cast<unsigned long long>(before.frames_rendered),static_cast<unsigned long long>(before.instructions),
-@@ -509,10 +640,23 @@
+@@ -509,10 +647,23 @@
                  if(focused && !controls.binding() && touch.steering_active()) in.analog[0]=touch.steering_adc();
                  if(!stopped && !quit) touch.consume();
              } else {controls.sample(touch_actions,false);touch.clear();}
@@ -1920,7 +1996,7 @@
                  const uint64_t completed=machine->stats().instructions;
                  if(instruction_limit && completed>=instruction_limit) {
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -527,6 +671,10 @@
+@@ -527,6 +678,10 @@
  #endif
                  const Uint64 step_start=audio_diagnostics?SDL_GetTicksNS():0;
                  const auto outcome=machine->run_until_frame(budget);
@@ -1931,7 +2007,7 @@
                  if(audio_diagnostics) max_step=std::max(max_step,SDL_GetTicksNS()-step_start);
  #ifdef SEGARALLY_INPUT_RECORDING
                  if(recorded_resume){recorded_resume->after=srally::host_input::Witness::of(machine->stats());recorded_resume->reason=outcome.reason;recorded_result=outcome;}
-@@ -539,7 +687,21 @@
+@@ -539,7 +694,21 @@
                         a.reference_cycles!=b.reference_cycles || a.frames_rendered!=b.frames_rendered)
                          throw std::runtime_error("Native software/GPU machines diverged before presentation");
                  }
@@ -1947,14 +2023,14 @@
 +                        previous_board_time = frame.board_time_ns;
 +                        source_start = start + frame.board_time_ns - std::min<Uint64>(frame.board_time_ns,period);
 +                        source_end = start + frame.board_time_ns;
-+                        if (!next_motion_output) next_motion_output = source_start;
++                        output_pacing.seed(SDL_GetTicksNS(),native_metal->next_display_target_ns());
 +                    }
 +#endif
 +                }
                  else if(outcome.reason!=Machine::Reason::Budget) {
                      stopped=true;result=3;audio.clear();
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -571,7 +733,13 @@
+@@ -571,7 +740,13 @@
                          if(producer_at) max_producer_gap=std::max(max_producer_gap,now-producer_at);
                          producer_at=now;
                      }
@@ -1968,14 +2044,14 @@
                      if(audio_diagnostics) max_audio_push=std::max(max_audio_push,SDL_GetTicksNS()-push_start);
                  }
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -596,7 +764,14 @@
+@@ -596,7 +771,14 @@
  #endif
              }
              if(quit && !new_frame) break;
 -            if(!new_frame && !stopped && !display_paused) {diagnostic_log();continue;}
 +            if(!new_frame && !hold_source && !stopped && !display_paused) {diagnostic_log();continue;}
 +#ifdef SEGARALLY_IOS_MOTION
-+            if (use_motion && new_frame && displayed && SDL_GetTicksNS() < next_motion_output) {
++            if (use_motion && new_frame && displayed && SDL_GetTicksNS() < output_pacing.due()) {
 +                ++displayed;
 +                diagnostic_log();
 +                continue;
@@ -1984,7 +2060,7 @@
              const Uint64 presentation_start=audio_diagnostics?SDL_GetTicksNS():0;
              if(show_display_controls && new_frame) {display.set_open(true);show_display_controls=false;}
              display.set_touch_interface(touch.visible);
-@@ -606,8 +781,41 @@
+@@ -606,8 +788,37 @@
  #ifdef SEGARALLY_NATIVE_METAL
              if(native_metal) {
                  if(new_frame) ++displayed;
@@ -1997,10 +2073,7 @@
 +                // A render override lives only while the GPU packs this frame.
 +                std::optional<std::vector<rt::GeoPoly>> blended;
 +                if (use_motion && source_end > source_start && !display.open()) {
-+                    const Uint64 now = SDL_GetTicksNS();
-+                    if (now > next_motion_output)
-+                        next_motion_output += ((now - next_motion_output) / output_period) * output_period;
-+                    const auto sample = std::clamp(next_motion_output,source_start,source_end);
++                    const auto sample = std::clamp(output_pacing.take(SDL_GetTicksNS()),source_start,source_end);
 +                    const float phase = float(sample-source_start) / float(source_end-source_start);
 +                    if (phase < 1.f) {
 +                        blended = motion.picture(*motion_geo,phase);
@@ -2012,7 +2085,6 @@
 +                    } else {
 +                        motion_result = MotionPresentation::Late;
 +                    }
-+                    next_motion_output += output_period;
 +                }
 +                // A rejected pair can reuse the last raw render. If the
 +                // cached screen contains a blend, restore raw geometry once.
@@ -2028,7 +2100,7 @@
              } else
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
-@@ -683,7 +891,11 @@
+@@ -683,7 +894,11 @@
                  if(!stopped)terminal_kind=(frame_limit&&displayed>=frame_limit)?record::TerminalKind::FrameLimit:record::TerminalKind::InstructionLimit;
  #endif
              }
@@ -2041,7 +2113,7 @@
                  // Pace the host to the machine's exact board time, without changing device clocks.
                  const Uint64 deadline=start+stats.board_time_ns,now=SDL_GetTicksNS();
                  if(audio_diagnostics && now>deadline) max_lateness=std::max(max_lateness,now-deadline);
-@@ -705,6 +917,10 @@
+@@ -705,6 +920,10 @@
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
          if(native_vulkan) native_vulkan->drain();

@@ -81,6 +81,27 @@ int main() {
     assert(shallow.sample(10,false,0.f) == 0.f);
     assert(shallow.sample(11,true,-.019f) == 0.f);
 
+    // Video may skip a counter even though the physics update continues.
+    LandingContact skipped_video;
+    assert(!skipped_video.sample(100,true,0.f));
+    assert(!skipped_video.sample(101,false,-.018f));
+    assert(!skipped_video.sample(102,false,-.021f));
+    assert(!skipped_video.sample(104,false,-.024f));
+    assert(!skipped_video.sample(104,false,-.027f));
+    assert(!skipped_video.sample(105,false,-.030f));
+    assert(skipped_video.sample(107,true,-.034f) == .034f);
+    assert(!skipped_video.sample(107,true,-.034f));
+
+    LandingContact two_updates;
+    assert(!two_updates.sample(10,true,0.f));
+    assert(!two_updates.sample(11,false,-.03f));
+    assert(!two_updates.sample(12,false,-.04f));
+    assert(two_updates.sample(12,true,-.04f) == .04f);
+    assert(!two_updates.sample(12,true,-.04f));
+    assert(!two_updates.sample(13,false,-.03f));
+    assert(!two_updates.sample(14,false,-.04f));
+    assert(!two_updates.sample(17,true,-.05f)); // long observation gap
+
     ContactOnset onset;
     assert(onset.new_impact(PlayerContact::Kind::Wall, 0, 0.02f) > 0);
     assert(onset.new_impact(PlayerContact::Kind::Wall, 0, 0.02f) == 0);
