@@ -118,7 +118,7 @@
  #include <cstdio>
  #include <cstdlib>
  #include <exception>
-@@ -13,6 +16,157 @@
+@@ -13,6 +16,161 @@
  #include <unistd.h>
  
  extern int segarally_host_main(int argc, char **argv);
@@ -148,6 +148,10 @@
 +            static UIImpactFeedbackGenerator *collisionFallback;
 +            static uint64_t collisionUntilNs;
 +            static bool protectedImpactPlaying;
++            const bool traceWall = diagnostics && feedback.collision && !feedback.landing && !feedback.car;
++            const auto wallTime = static_cast<unsigned long long>(feedback.wall_board_ns);
++            if (traceWall)
++                fprintf(stderr, "Haptic wall submit board_ns=%llu\n", wallTime);
 +            if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
 +                if (feedback.collision && diagnostics)
 +                    fputs("Haptic playback collision: inactive application\n", stderr);
@@ -157,7 +161,7 @@
 +            if (feedback.milliseconds && now < collisionUntilNs &&
 +                (!feedback.collision || (protectedImpactPlaying && !feedback.landing && !feedback.car))) {
 +                if (feedback.collision && diagnostics)
-+                    fputs("Haptic playback wall: suppressed during landing or car impact\n", stderr);
++                    fprintf(stderr, "Haptic playback wall: suppressed during landing or car impact board_ns=%llu\n", wallTime);
 +                return;
 +            }
 +
@@ -276,7 +280,7 @@
  
  static int app_main(int argc, char **argv)
  {
-@@ -27,6 +181,24 @@
+@@ -27,6 +185,24 @@
              return 1;
          }
          [work setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
@@ -301,7 +305,7 @@
          NSString *assets = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"assets"];
          setenv("SEGARALLY_DATA_DIR", assets.fileSystemRepresentation, 1);
          setenv("SEGARALLY_SAVE_DIR", work.path.fileSystemRepresentation, 1);
-@@ -57,19 +229,12 @@
+@@ -57,19 +233,12 @@
  
  int main(int argc, char **argv)
  {
@@ -1373,7 +1377,7 @@
 +}
 --- /dev/null
 +++ b/src/app/rally_motion/phone_feedback.hpp
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,80 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -1389,6 +1393,7 @@
 +    bool collision = false;
 +    bool landing = false;
 +    bool car = false;
++    uint64_t wall_board_ns = 0;
 +};
 +
 +class PhoneFeedback {
@@ -1424,7 +1429,7 @@
 +        }
 +        if (!impact_.milliseconds || (landing && !impact_.landing) ||
 +            (landing == impact_.landing && strength > impact_.strength))
-+            impact_ = {std::min(strength, 1.f), milliseconds, true, landing};
++            impact_ = {std::min(strength, 1.f), milliseconds, true, landing, false, landing ? 0 : now};
 +        impact_until_ = std::max(impact_until_, now + uint64_t(impact_.milliseconds) * 1'000'000);
 +    }
 +
@@ -1443,6 +1448,8 @@
 +        return now >= impact_until_ ? road : FeedbackPulse{};
 +    }
 +
++    uint64_t pending_wall_time() const { return impact_.wall_board_ns; }
++
 +private:
 +    int last_torque_ = 0;
 +    uint64_t last_road_ = 0, impact_until_ = 0, landing_until_ = 0;
@@ -1453,7 +1460,7 @@
 +} // namespace app::rally
 --- /dev/null
 +++ b/src/app/rally_motion/player_contact.hpp
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,125 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -1468,6 +1475,8 @@
 +    Kind kind;
 +    float strength;
 +    unsigned milliseconds;
++    unsigned wall_mask = 0;
++    float wall_penetration = 0.f;
 +};
 +
 +// These program counters and the player pose slot belong to the verified
@@ -1535,8 +1544,11 @@
 +        if (impact > 0) report(context,{PlayerContact::Kind::Landing,impact,110});
 +    } else if (pc == wall_return) {
 +        const auto penetration = std::bit_cast<float>(registers[16]);
-+        if (std::isfinite(penetration) && (penetration > 0 || (peek(0x213960) & 15u)))
-+            report(context, {PlayerContact::Kind::Wall, std::max(penetration,0.f), 80});
++        if (std::isfinite(penetration)) {
++            const unsigned mask = peek(0x213960) & 15u;
++            if (penetration > 0 || mask)
++                report(context, {PlayerContact::Kind::Wall, std::max(penetration,0.f), 80, mask, penetration});
++        }
 +    } else {
 +        const auto impulse = std::bit_cast<float>(registers[27]);
 +        if (std::isfinite(impulse) && impulse > 0)
@@ -1852,7 +1864,7 @@
  #ifdef M2_INSTRUCTION_BOUNDARY_HOOK
          fprintf(stderr,"Exact instruction boundary hook=%d (reference comparison uses outer loop)\n",int(instruction_boundary_hook));
  #endif
-@@ -422,6 +450,42 @@
+@@ -422,6 +450,57 @@
              // must not be mistaken for a machine, renderer or pacing stall.
              max_diagnostic_log=SDL_GetTicksNS()-now;
          };
@@ -1877,16 +1889,31 @@
 +            [&](uint64_t now, uint64_t frame, app::rally::PlayerContact contact) {
 +                if (!feedback_active) return;
 +                const float strength = contact_onset.new_impact(contact.kind, frame, contact.strength);
++                if (display_settings.show_fps && contact.kind == app::rally::PlayerContact::Kind::Wall) {
++                    fprintf(stderr, "Haptic wall probe frame=%llu board_ns=%llu mask=0x%x penetration=%.6g decision=%s\n",
++                        static_cast<unsigned long long>(frame), static_cast<unsigned long long>(now),
++                        contact.wall_mask, double(contact.wall_penetration),
++                        strength > 0 ? "pulse_requested" : "continuous_contact_cooldown");
++                }
 +                if (strength > 0) {
++                    const auto prior_wall = feedback.pending_wall_time();
 +                    feedback.impact(now, strength, contact.milliseconds,
 +                        contact.kind == app::rally::PlayerContact::Kind::Landing,
 +                        contact.kind == app::rally::PlayerContact::Kind::Car);
-+                    if (display_settings.show_fps)
++                    if (display_settings.show_fps) {
++                        const auto pending_wall = feedback.pending_wall_time();
++                        if (prior_wall && prior_wall != pending_wall)
++                            fprintf(stderr, "Haptic wall queue board_ns=%llu decision=replaced\n",
++                                static_cast<unsigned long long>(prior_wall));
++                        if (contact.kind == app::rally::PlayerContact::Kind::Wall && pending_wall != now)
++                            fprintf(stderr, "Haptic wall queue board_ns=%llu decision=not_selected\n",
++                                static_cast<unsigned long long>(now));
 +                        fprintf(stderr, "Haptic %s frame=%llu board_ns=%llu strength=%.3f duration_ms=%u\n",
 +                            contact.kind == app::rally::PlayerContact::Kind::Wall ? "wall" :
 +                            contact.kind == app::rally::PlayerContact::Kind::Car ? "car" : "landing",
 +                            static_cast<unsigned long long>(frame), static_cast<unsigned long long>(now),
 +                            double(strength), contact.milliseconds);
++                    }
 +                }
 +            });
 +        if (!has_contact) fputs("Player collision haptics unavailable on this build\n", stderr);
@@ -1895,7 +1922,7 @@
          while(!quit) {
              const Uint64 input_start=audio_diagnostics?SDL_GetTicksNS():0;
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -437,7 +501,11 @@
+@@ -437,7 +516,11 @@
                  // held pedal or the Settings-opening finger into ImGui's mouse.
                  const bool blocked_pointer=touch.blocked_contacts();
                  if(event.type==SDL_EVENT_FINGER_DOWN) {
@@ -1908,7 +1935,7 @@
                          touch.visible=true;
                          touch_consumed=touch.down(event.tfinger.touchID,event.tfinger.fingerID,
                              event.tfinger.x*touch_width,event.tfinger.y*touch_height,
-@@ -464,22 +532,98 @@
+@@ -464,22 +547,98 @@
                          if(display.open()) display.set_open(false);else quit=true;
                      }
                  }
@@ -2008,7 +2035,7 @@
              std::array<bool,app::segarally::action_count> touch_actions{};
              using Action=app::segarally::Action;
              for(const auto &[action,button]:std::array<std::pair<Action,rally::Button>,8>{{
-@@ -492,7 +636,7 @@
+@@ -492,7 +651,7 @@
              const auto before=machine->stats();
              // Display navigation cannot advance replay events or change the
              // remembered shifter while guest execution is paused.
@@ -2017,7 +2044,7 @@
              if(replay && replay->apply(before.frames_rendered,in)) {
                  fprintf(stderr,"Input replay event: frame=%llu instructions=%llu cycles=%llu in0=%02x steer=%02x gas=%02x brake=%02x\n",
                      static_cast<unsigned long long>(before.frames_rendered),static_cast<unsigned long long>(before.instructions),
-@@ -509,10 +653,23 @@
+@@ -509,10 +668,23 @@
                  if(focused && !controls.binding() && touch.steering_active()) in.analog[0]=touch.steering_adc();
                  if(!stopped && !quit) touch.consume();
              } else {controls.sample(touch_actions,false);touch.clear();}
@@ -2044,18 +2071,22 @@
                  const uint64_t completed=machine->stats().instructions;
                  if(instruction_limit && completed>=instruction_limit) {
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -527,6 +684,10 @@
+@@ -527,6 +699,14 @@
  #endif
                  const Uint64 step_start=audio_diagnostics?SDL_GetTicksNS():0;
                  const auto outcome=machine->run_until_frame(budget);
 +#ifdef SEGARALLY_IOS
++                const auto pending_wall = feedback.pending_wall_time();
 +                const auto pulse = feedback.take(machine->stats().board_time_ns);
++                if (display_settings.show_fps && pending_wall && pulse.car)
++                    fprintf(stderr, "Haptic wall queue board_ns=%llu decision=car_priority\n",
++                        static_cast<unsigned long long>(pending_wall));
 +                if (pulse.milliseconds) RallyPhoneFeedback(pulse, display_settings.show_fps);
 +#endif
                  if(audio_diagnostics) max_step=std::max(max_step,SDL_GetTicksNS()-step_start);
  #ifdef SEGARALLY_INPUT_RECORDING
                  if(recorded_resume){recorded_resume->after=srally::host_input::Witness::of(machine->stats());recorded_resume->reason=outcome.reason;recorded_result=outcome;}
-@@ -539,7 +700,20 @@
+@@ -539,7 +719,20 @@
                         a.reference_cycles!=b.reference_cycles || a.frames_rendered!=b.frames_rendered)
                          throw std::runtime_error("Native software/GPU machines diverged before presentation");
                  }
@@ -2077,7 +2108,7 @@
                  else if(outcome.reason!=Machine::Reason::Budget) {
                      stopped=true;result=3;audio.clear();
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -571,7 +745,13 @@
+@@ -571,7 +764,13 @@
                          if(producer_at) max_producer_gap=std::max(max_producer_gap,now-producer_at);
                          producer_at=now;
                      }
@@ -2091,7 +2122,7 @@
                      if(audio_diagnostics) max_audio_push=std::max(max_audio_push,SDL_GetTicksNS()-push_start);
                  }
  #ifdef SEGARALLY_INPUT_RECORDING
-@@ -596,7 +776,14 @@
+@@ -596,7 +795,14 @@
  #endif
              }
              if(quit && !new_frame) break;
@@ -2107,7 +2138,7 @@
              const Uint64 presentation_start=audio_diagnostics?SDL_GetTicksNS():0;
              if(show_display_controls && new_frame) {display.set_open(true);show_display_controls=false;}
              display.set_touch_interface(touch.visible);
-@@ -606,8 +793,38 @@
+@@ -606,8 +812,38 @@
  #ifdef SEGARALLY_NATIVE_METAL
              if(native_metal) {
                  if(new_frame) ++displayed;
@@ -2148,7 +2179,7 @@
              } else
  #endif
  #ifdef SEGARALLY_NATIVE_VULKAN
-@@ -683,7 +900,11 @@
+@@ -683,7 +919,11 @@
                  if(!stopped)terminal_kind=(frame_limit&&displayed>=frame_limit)?record::TerminalKind::FrameLimit:record::TerminalKind::InstructionLimit;
  #endif
              }
@@ -2161,7 +2192,7 @@
                  // Pace the host to the machine's exact board time, without changing device clocks.
                  const Uint64 deadline=start+stats.board_time_ns,now=SDL_GetTicksNS();
                  if(audio_diagnostics && now>deadline) max_lateness=std::max(max_lateness,now-deadline);
-@@ -698,13 +919,21 @@
+@@ -698,13 +938,21 @@
                  }
              }
              diagnostic_log();

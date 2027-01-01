@@ -53,6 +53,7 @@ int main() {
     ram[0x213960] = 1;
     sample(0x5d421c);
     assert(events.size() == 3 && events.back().kind == PlayerContact::Kind::Wall && events.back().strength == 0.f);
+    assert(events.back().wall_mask == 1 && events.back().wall_penetration == 0.f);
     ram[0x213960] = 0;
     ram[0x213974] = 15;
     sample(0x5d4c88,1);
@@ -152,7 +153,8 @@ int main() {
     feedback.impact(264'000'000, 1.f, 80);
     const auto touchdown = feedback.take(264'000'000);
     assert(touchdown.collision && touchdown.landing && touchdown.milliseconds == 110);
-    assert(wall.collision && wall.milliseconds == 80 && wall.strength == 0.9f);
+    assert(wall.collision && wall.milliseconds == 80 && wall.strength == 0.9f &&
+           wall.wall_board_ns == 262'000'000);
 
     PhoneFeedback concurrent;
     constexpr uint64_t ms = 1'000'000;
